@@ -21,13 +21,6 @@ A Windows 11 desktop AI co-pilot modeled after **Skydive on macOS**—combining 
 - **Windows UI Automation + Visual Hybrid Targeting**
   - Combines live vision coordinates with `.NET UIAutomationClient` (`inspect_ui_elements`, `click_element`) to resolve exact foreground control bounds and IDs without heavy COM dependencies.
 
-- **Background Mail Notifications (IMAP + Windows Credential Manager)**
-  - Monitors incoming mail (`Gmail`, `Outlook / Office 365`, `Yahoo`, `iCloud`, or custom IMAP SSL) in the background, stores App Passwords securely in **Windows Credential Manager** (or `SKYDIVE_MAIL_PASSWORD`), displays live Windows tray toast alerts + a `Mail` badge on the pill + optional screen banners, and lets you ask Skydive to check unread emails via `check_mail`.
-
-- **Extensible Multi-App Plugin System + Interactive Guides (`plugins/`)**
-  - Ships with built-in plugins and visual **Guide** playbooks across **Mail**, **Web Browsers** (Chrome/Edge/Firefox/Brave), **Dev Tools** (VS Code/Windows Terminal/Git), **Windows 11 System** (Settings deep-links, Explorer, media keys), **Office & Notes** (Excel/Word/notes), and **Comms & Media** (Spotify/Discord/Teams/Slack/WhatsApp/Zoom).
-  - Access any guide or quick action in 1 click via the **`Apps`** button on the pill, or drop custom `.py` plugins into `plugins/`.
-
 - **Three Operating Modes (`Auto` · `Act` · `Guide`)**
   - **`Auto`**: Automatically chooses between acting directly on your desktop or guiding you visually when you ask how/where to do something.
   - **`Act`**: Executes mouse clicks, drags, scrolls, Unicode text entry, hotkeys, and app launching directly via Win32 `SendInput`.

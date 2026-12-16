@@ -23,11 +23,9 @@ from skydive.live_client import (  # noqa: E402
     build_system_instruction,
     build_tool_declarations,
 )
-from skydive.mail_watcher import ImapMailClient, format_imap_error, parse_email_message  # noqa: E402
 from skydive.memory import EveMemoryManager  # noqa: E402
 from skydive.overlay import OverlayAnnotation, SkydiveOverlayWindow  # noqa: E402
-from skydive.pill import SkydivePillWindow, SkydiveSettingsDialog, load_skydive_config  # noqa: E402
-from skydive.plugins import PluginRegistry  # noqa: E402
+from skydive.pill import SkydivePillWindow, load_skydive_config  # noqa: E402
 from skydive.win32 import (  # noqa: E402
     HumanOverrideMonitor,
     MonitorRect,
@@ -105,16 +103,10 @@ def test_tool_declarations_and_prompts():
         "type_text",
         "hotkey",
         "scroll",
-        "open_app",
-        "open_url",
         "highlight_box",
         "circle_target",
         "arrow_to",
         "clear_annotations",
-        "list_plugins",
-        "run_plugin_action",
-        "start_app_guide",
-        "check_mail",
         "task_complete",
     ):
         assert required in names, f"Missing tool {required}"
@@ -131,7 +123,6 @@ def test_tool_declarations_and_prompts():
     for m in ("Auto", "Act", "Guide"):
         instr = build_system_instruction(m)
         assert m.upper() in instr.upper()
-        assert "open_url" in instr
     print(f"✅ [Test] Tool declarations ({len(decls)} NON_BLOCKING tools) & setup payload passed.")
 
 
@@ -213,84 +204,17 @@ def test_qt_ui_components():
     pill = SkydivePillWindow(initial_mode="Auto")
     pill.set_state("listening")
     pill.set_mic_level(0.45)
-    pill.set_mail_badge(3)
-    assert pill.mail_btn.text() == "Mail 3"
     pill.append_transcript("user", "Show me where settings is")
-    pill.append_mail_alert("Alice", "Build Passed", "All tests green")
     pill.append_action("highlight_box(Settings)")
     app.processEvents()
     assert pill._drawer_open is True
 
     cfg = load_skydive_config()
-    assert "model" in cfg and "fps" in cfg and "mail_enabled" in cfg
-
-    dlg = SkydiveSettingsDialog(cfg, parent=pill, initial_tab=1)
-    assert dlg.tabs.count() == 2
-    dlg.close()
+    assert "model" in cfg and "fps" in cfg
 
     overlay.close()
     pill.close()
-    print("✅ [Test] PySide6 Overlay, Mail Badge/Settings & Pill UI instantiation passed.")
-
-
-def test_mail_parser_and_plugins():
-    raw_email = (
-        b"From: =?utf-8?q?GitHub_Alerts?= <noreply@github.com>\r\n"
-        b"Subject: =?utf-8?q?[Skydive]_PR_Merged?=\r\n"
-        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
-        b"Your pull request was merged cleanly into main.\r\n"
-    )
-    summary = parse_email_message(42, raw_email)
-    assert summary.uid == 42
-    assert "GitHub" in summary.sender
-    assert "PR Merged" in summary.subject
-    assert "merged cleanly" in summary.snippet
-
-    gmail_client = ImapMailClient("imap.gmail.com", 993, "you@gmail.com", "abcd efgh ijkl mnop")
-    assert gmail_client.password == "abcdefghijklmnop"
-    friendly_err = format_imap_error(Exception(b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)"), "imap.gmail.com")
-    assert "App Password" in friendly_err and "myaccount.google.com/apppasswords" in friendly_err
-
-    # Failed IMAP auth must propagate ok=False (never ok=True) from mail.check_mail & mail.search_mail
-    fake_watcher = MagicMock()
-    fake_watcher.email_addr = "you@gmail.com"
-    fake_watcher.host = "imap.gmail.com"
-    fake_watcher.last_check_ok = False
-    fake_watcher.last_error = friendly_err
-    fake_watcher.get_recent_unread.return_value = []
-    fake_watcher.search_messages.return_value = []
-
-    ctrl = MagicMock(spec=SkydiveInputController)
-    ctrl.abort_event = MagicMock()
-    ctrl.abort_event.is_set.return_value = False
-    reg = PluginRegistry(controller=ctrl, mail_watcher=fake_watcher)
-    res_check = reg.execute_action("mail", "check_mail", {"limit": 5})
-    assert res_check["ok"] is False and "App Password" in res_check["error"]
-    res_search = reg.execute_action("mail", "search_mail", {"query": "job", "limit": 5})
-    assert res_search["ok"] is False and "mail.google.com" in res_search["webmail_url"]
-
-    summary_list = reg.list_summary()
-    pids = {p["plugin_id"] for p in summary_list}
-    for expected in ("mail", "browser", "devtools", "windows_system", "office_notes", "comms_media"):
-        assert expected in pids, f"Missing built-in plugin {expected}"
-
-    assert reg.find_guide("vscode") is not None
-    assert reg.find_guide("chrome") is not None
-    assert reg.find_guide("excel") is not None
-    assert reg.find_guide("settings") is not None
-
-    blocked = reg.execute_action("browser", "open_url", {"url": "https://example.com"}, guide_only=True)
-    assert blocked["ok"] is False and "Guide mode" in blocked["error"]
-
-    disp = SkydiveToolDispatcher(controller=ctrl, plugins=reg)
-    res_disp_mail = disp.execute("check_mail", {"query": "job", "limit": 3})
-    assert res_disp_mail["ok"] is False and "webmail_url" in res_disp_mail
-    disp.set_mode("Guide")
-    g_res = disp.execute("start_app_guide", {"app_or_topic": "vscode"})
-    assert g_res["ok"] is True and len(g_res["steps"]) >= 3
-    blocked_url = disp.execute("open_url", {"url": "https://mail.google.com"})
-    assert blocked_url["ok"] is False and "Guide mode" in blocked_url["error"]
-    print(f"✅ [Test] Mail parser & multi-app PluginRegistry ({len(pids)} plugins, {len(reg.list_all_guides())} guides) passed.")
+    print("✅ [Test] PySide6 Overlay & Skydive Pill UI instantiation passed.")
 
 
 def test_override_debounce_and_pause():
@@ -325,7 +249,6 @@ def run_all():
     test_guide_mode_blocks_actions_allows_annotations()
     test_tool_declarations_and_prompts()
     test_screen_diff_and_uia_elements()
-    test_mail_parser_and_plugins()
     test_override_debounce_and_pause()
     test_memory_roundtrip()
     test_screen_capture()
