@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Skydive for Windows — Floating Top-Center Capsule UI, Orb & Settings Dialog
-FILE: skydive_pill.py
+PACKAGE: skydive.pill
 """
 
 from __future__ import annotations
@@ -29,11 +29,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from skydive_audio import list_audio_inputs, list_audio_outputs
-from skydive_overlay import apply_capture_exclusion
-
-WORKSPACE_ROOT = Path(__file__).resolve().parent
-CONFIG_PATH = WORKSPACE_ROOT / "skydive_config.json"
+from .audio import list_audio_inputs, list_audio_outputs
+from .overlay import apply_capture_exclusion
+from .paths import CONFIG_PATH
 
 DEFAULT_CONFIG: Dict[str, object] = {
     "model": "gemini-4-live",

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Skydive for Windows — DPI-Aware Win32 Screen Capture, Input Engine & Human Override
-FILE: skydive_win32.py
+PACKAGE: skydive.win32
 """
 
 from __future__ import annotations
@@ -24,13 +24,10 @@ import mss
 from PIL import Image
 from pynput import keyboard, mouse
 
-try:
-    from eve_safety import StarkSafetyGuardrails
-except ImportError:
-    StarkSafetyGuardrails = None
+from .paths import LOG_PATH
+from .safety import StarkSafetyGuardrails
 
-WORKSPACE_ROOT = Path(__file__).resolve().parent
-LOG_FILE = WORKSPACE_ROOT / "eve_actions.log"
+LOG_FILE = LOG_PATH
 
 logger = logging.getLogger("SkydiveWin32")
 if not logger.handlers:

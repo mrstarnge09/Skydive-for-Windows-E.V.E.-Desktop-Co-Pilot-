@@ -1,26 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-Portable SQLite Episodic Memory Manager
+Portable SQLite episodic memory manager for Skydive for Windows.
 """
+
+from __future__ import annotations
 
 import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from typing import Union
 
-EVE_ROOT = Path(__file__).resolve().parent
-DB_PATH = EVE_ROOT / "eve_voice_memory.sqlite3"
+from .paths import DATA_DIR, DB_PATH
 
 
 class EveMemoryManager:
-    def __init__(self, db_path: Path = DB_PATH):
+    """Stores and searches conversation turns and tool observations in SQLite."""
+
+    def __init__(self, db_path: Union[Path, str] = DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path)
         self.setup_database()
 
-    def setup_database(self):
-        """Creates the episodic memory table if it does not exist."""
+    def setup_database(self) -> None:
         with self.conn:
             self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS memory (
@@ -31,8 +34,7 @@ class EveMemoryManager:
                 )
             """)
 
-    def remember(self, role: str, content: str):
-        """Logs a conversation turn or tool observation into SQLite."""
+    def remember(self, role: str, content: Union[str, dict, list]) -> None:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if isinstance(content, (dict, list)):
             content = json.dumps(content)
@@ -42,8 +44,7 @@ class EveMemoryManager:
                 (timestamp, role, str(content)),
             )
 
-    def search_memory(self, keyword: str) -> list:
-        """Searches past memory logs for a specific keyword using SQL LIKE matching."""
+    def search_memory(self, keyword: str) -> list[dict]:
         cursor = self.conn.cursor()
         cursor.execute(
             "SELECT id, timestamp, role, content FROM memory WHERE content LIKE ? ORDER BY id DESC",
@@ -54,8 +55,7 @@ class EveMemoryManager:
             for row in cursor.fetchall()
         ]
 
-    def export_to_json(self, export_file_path: Path = EVE_ROOT / "memory_export.json") -> Path:
-        """Exports all episodic memory logs into a JSON file."""
+    def export_to_json(self, export_file_path: Path = DATA_DIR / "memory_export.json") -> Path:
         cursor = self.conn.cursor()
         cursor.execute("SELECT id, timestamp, role, content FROM memory ORDER BY id ASC")
         all_logs = [
@@ -65,6 +65,6 @@ class EveMemoryManager:
         export_file_path.write_text(json.dumps(all_logs, indent=2, ensure_ascii=False), encoding="utf-8")
         return export_file_path
 
-    def close(self):
+    def close(self) -> None:
         if self.conn:
             self.conn.close()

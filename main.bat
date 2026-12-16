@@ -12,7 +12,9 @@ if not defined GEMINI_API_KEY (
     exit /b 1
 )
 
+set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
 set "PY_EXE="
+
 if exist "%~dp0.venv\Scripts\python.exe" (
     set "PY_EXE=%~dp0.venv\Scripts\python.exe"
 ) else if exist "%~dp0venv\Scripts\python.exe" (
@@ -26,7 +28,7 @@ if exist "%~dp0.venv\Scripts\python.exe" (
 )
 
 echo [Skydive] Launching Skydive for Windows...
-"%PY_EXE%" "%~dp0skydive_app.py"
+"%PY_EXE%" -m skydive
 if errorlevel 1 (
     echo [Skydive] Stopped with an error. Review the message above.
     pause

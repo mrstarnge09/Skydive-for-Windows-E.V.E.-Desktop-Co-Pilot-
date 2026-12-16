@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Skydive for Windows — Main Application & System Tray Orchestrator
-FILE: skydive_app.py
+PACKAGE: skydive.app
 """
 
 from __future__ import annotations
@@ -17,16 +17,16 @@ from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QPainter, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from skydive_audio import SkydiveAudioEngine
-from skydive_live_client import SkydiveLiveWorker
-from skydive_overlay import SkydiveOverlayWindow
-from skydive_pill import (
+from .audio import SkydiveAudioEngine
+from .live_client import SkydiveLiveWorker
+from .overlay import SkydiveOverlayWindow
+from .pill import (
     SkydivePillWindow,
     SkydiveSettingsDialog,
     load_skydive_config,
     save_skydive_config,
 )
-from skydive_win32 import (
+from .win32 import (
     HumanOverrideMonitor,
     SkydiveInputController,
     enable_dpi_awareness,

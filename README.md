@@ -37,16 +37,18 @@ A Windows 11 desktop AI co-pilot modeled after **Skydive on macOS**—combining 
 
 ```mermaid
 flowchart LR
-    U["User (Voice / Text / Hotkeys)"] --> P["Floating Pill UI (skydive_pill.py)"]
+    U["User (Voice / Text / Hotkeys)"] --> P["Floating Pill UI (skydive.pill)"]
     U --> M["Override Monitor (Esc x2 / Mouse / Keys)"]
-    P <--> A["QtMultimedia Audio (skydive_audio.py)"]
-    P <--> L["Live Multimodal Client (skydive_live_client.py)"]
+    P <--> A["QtMultimedia Audio (skydive.audio)"]
+    P <--> L["Live Multimodal Client (skydive.live_client)"]
     A <--> L
     L <--> G["Gemini Live WebSocket (gemini-4-live)"]
-    L --> W["DPI-Aware Win32 Engine (skydive_win32.py)"]
-    L --> O["Click-Through Overlay (skydive_overlay.py)"]
-    L --> DB["SQLite Memory (eve_memory.py)"]
+    L --> W["DPI-Aware Win32 Engine (skydive.win32)"]
+    L --> O["Click-Through Overlay (skydive.overlay)"]
+    L --> DB["SQLite Memory (skydive.memory)"]
 ```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full folder layout.
 
 ---
 
@@ -56,7 +58,7 @@ flowchart LR
 
 - **OS:** Windows 10 / 11 (64-bit)
 - **Python:** Python 3.10+
-- **API Key:** A Gemini API key set in `GEMINI_API_KEY`
+- **API Key:** A Gemini API key set in `GEMINI_API_KEY` (see `.env.example`)
 
 ### Installation
 
@@ -66,6 +68,7 @@ cd Skydive-for-Windows-E.V.E.-Desktop-Co-Pilot-
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install -e .
 ```
 
 Set your Gemini API key once in Windows Environment Variables (never commit keys to the repo):
@@ -78,10 +81,12 @@ Close and reopen your terminal after running `setx`.
 
 ### Run
 
-Double-click **`main.bat`** or **`start_skydive.bat`**, or launch directly:
+Double-click **`main.bat`** (or **`scripts\start_skydive.bat`**), or run from PowerShell:
 
 ```powershell
-python skydive_app.py
+skydive
+# or without editable install:
+$env:PYTHONPATH="src"; python -m skydive
 ```
 
 ---
@@ -103,5 +108,5 @@ python skydive_app.py
 ## Running Tests
 
 ```powershell
-python test_skydive.py
+python tests/test_skydive.py
 ```

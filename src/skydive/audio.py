@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Skydive for Windows — QtMultimedia Full-Duplex Audio Engine (16kHz Mic In / 24kHz TTS Out)
-FILE: skydive_audio.py
+PACKAGE: skydive.audio
 """
 
 from __future__ import annotations

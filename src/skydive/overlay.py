@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""
 Skydive for Windows — Transparent Click-Through Desktop Annotation & Guidance Overlay
-FILE: skydive_overlay.py
+PACKAGE: skydive.overlay
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 
-from skydive_win32 import MonitorRect, get_monitor_rect, norm_box_to_screen, norm_to_screen
+from .win32 import MonitorRect, get_monitor_rect, norm_box_to_screen, norm_to_screen
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000

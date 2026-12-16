@@ -3,7 +3,7 @@ r"""
 Skydive for Windows — Real-Time Multimodal Live Client & Tool Dispatcher
 Streams live desktop video + duplex audio to Gemini Live (gemini-4-live) and executes
 Win32 desktop actions + transparent screen annotations in real time.
-FILE: skydive_live_client.py
+PACKAGE: skydive.live_client
 """
 
 from __future__ import annotations
@@ -20,13 +20,9 @@ from typing import Any, Callable, Dict, List, Optional
 import websockets
 from PySide6.QtCore import QObject, Signal
 
-from skydive_overlay import OverlayAnnotation, SkydiveOverlayWindow
-from skydive_win32 import SkydiveInputController, capture_monitor_jpeg
-
-try:
-    from eve_memory import EveMemoryManager
-except ImportError:
-    EveMemoryManager = None
+from .memory import EveMemoryManager
+from .overlay import OverlayAnnotation, SkydiveOverlayWindow
+from .win32 import SkydiveInputController, capture_monitor_jpeg
 
 GEMINI_LIVE_WS = (
     "wss://generativelanguage.googleapis.com/ws/"
