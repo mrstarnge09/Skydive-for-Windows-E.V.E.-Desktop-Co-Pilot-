@@ -22,6 +22,7 @@ from PySide6.QtCore import QObject, Signal
 
 from .memory import EveMemoryManager
 from .overlay import OverlayAnnotation, SkydiveOverlayWindow
+from .plugins import PluginRegistry
 from .win32 import (
     SkydiveInputController,
     capture_monitor_jpeg,
@@ -68,6 +69,9 @@ GUIDE_TOOLS = {
     "clear_annotations",
     "list_windows",
     "inspect_ui_elements",
+    "list_plugins",
+    "start_app_guide",
+    "check_mail",
     "task_complete",
 }
 
@@ -296,6 +300,51 @@ def build_tool_declarations() -> List[Dict[str, Any]]:
             "parameters": {"type": "OBJECT", "properties": {}},
         },
         {
+            "name": "list_plugins",
+            "description": "List installed multi-app Skydive plugins, supported apps, actions, and interactive Guide playbooks.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "run_plugin_action",
+            "description": (
+                "Run a registered plugin action (e.g., plugin_id='windows_system', action='open_settings', "
+                "params_json='{\"page\":\"display\"}'; or plugin_id='browser', action='open_url'; or plugin_id='devtools', action='git_status')."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "plugin_id": {"type": "STRING"},
+                    "action": {"type": "STRING"},
+                    "params_json": {"type": "STRING", "description": "JSON object string of arguments."},
+                },
+                "required": ["plugin_id", "action"],
+            },
+        },
+        {
+            "name": "start_app_guide",
+            "description": (
+                "Load an interactive visual Guide playbook for an app or topic (e.g. 'vscode', 'chrome', 'settings', "
+                "'explorer', 'excel', 'word', 'terminal', 'spotify', 'comms', 'mail_setup') and highlight Step 1 on screen."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "app_or_topic": {"type": "STRING"},
+                },
+                "required": ["app_or_topic"],
+            },
+        },
+        {
+            "name": "check_mail",
+            "description": "Check recent unread emails via the configured IMAP mail notifier and return sender/subject summaries.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "limit": {"type": "INTEGER", "description": "Max unread emails to return (1..10). Default 5."},
+                },
+            },
+        },
+        {
             "name": "task_complete",
             "description": "Call when the requested desktop task or visual walkthrough is complete.",
             "parameters": {
@@ -367,9 +416,10 @@ def build_system_instruction(mode: str) -> str:
         "1. Be fast, direct, and concise. Speak naturally in short sentences—avoid long monologues.\n"
         "2. All coordinates are normalized 0..1000 on the primary monitor: (0,0) is top-left, (1000,1000) is bottom-right.\n"
         "3. Look carefully at the latest screen frame before clicking or annotating. Call inspect_ui_elements when you want exact Windows control bounds/IDs (and click_element to click by ID).\n"
-        "4. Check tool results: if screen_changed is false, inspect the updated screen or call inspect_ui_elements before repeating an action.\n"
-        "5. Never perform destructive operations (deleting files, formatting disks, closing unsaved work with Alt+F4).\n"
-        "6. Call task_complete once the goal is achieved.\n"
+        "4. Use list_plugins, start_app_guide, and run_plugin_action for multi-app workflows (VS Code, browsers, Excel, Settings, Mail, Spotify, Teams, etc.) instead of guessing shortcuts.\n"
+        "5. Check tool results: if screen_changed is false, inspect the updated screen or call inspect_ui_elements before repeating an action.\n"
+        "6. Never perform destructive operations (deleting files, formatting disks, closing unsaved work with Alt+F4).\n"
+        "7. Call task_complete once the goal is achieved.\n"
         f"{mode_rules}"
     )
 
@@ -386,12 +436,14 @@ class SkydiveToolDispatcher:
         on_action_event: Optional[Callable[[str], None]] = None,
         on_state_hint: Optional[Callable[[str], None]] = None,
         verify_screen_diff: bool = True,
+        plugins: Optional[PluginRegistry] = None,
     ):
         self.controller = controller
         self.overlay = overlay
         self.on_action_event = on_action_event
         self.on_state_hint = on_state_hint
         self.verify_screen_diff = verify_screen_diff
+        self.plugins = plugins or PluginRegistry(controller=controller)
         self.mode: str = "Auto"
         self.paused: bool = False
 
@@ -646,6 +698,65 @@ class SkydiveToolDispatcher:
                 self._emit_log("clear_annotations()")
                 return {"ok": True}
 
+            if name == "list_plugins":
+                summary = self.plugins.list_summary()
+                self._emit_log(f"list_plugins() -> {len(summary)} plugins")
+                return {"ok": True, "plugins": summary}
+
+            if name == "run_plugin_action":
+                pid = str(args.get("plugin_id", "")).strip()
+                act = str(args.get("action", "")).strip()
+                raw_params = args.get("params_json", "{}")
+                try:
+                    p_dict = json.loads(raw_params) if isinstance(raw_params, str) else dict(raw_params or {})
+                except Exception:
+                    p_dict = {}
+                res = self.plugins.execute_action(
+                    pid, act, p_dict, guide_only=(self.mode == "Guide")
+                )
+                self._emit_log(f"plugin({pid}.{act}) -> ok={res.get('ok')}")
+                return res
+
+            if name == "start_app_guide":
+                query = str(args.get("app_or_topic", "")).strip()
+                playbook = self.plugins.find_guide(query)
+                if not playbook:
+                    avail = [g.guide_id for g in self.plugins.list_all_guides()]
+                    return {"ok": False, "error": f"No guide found for {query!r}. Available: {avail}"}
+                if self.on_state_hint:
+                    self.on_state_hint("guiding")
+                if self.overlay and playbook.steps:
+                    s1 = playbook.steps[0]
+                    self.overlay.clear_all()
+                    self.overlay.set_banner(f"[{playbook.app_name}] Step 1/{len(playbook.steps)}: {s1.title} — {s1.instruction}")
+                    if s1.hint_control and isinstance(self.controller, SkydiveInputController):
+                        uia = self.controller.inspect_ui_elements(filter_text=s1.hint_control)
+                        if uia.get("ok") and uia.get("elements"):
+                            bx, by, bw, bh = uia["elements"][0]["box"]
+                            self.overlay.push_annotation(
+                                OverlayAnnotation(
+                                    kind="box", nx=bx, ny=by, nw=bw, nh=bh,
+                                    label=s1.title, step=1, color_name="amber", ttl=25.0
+                                )
+                            )
+                self._emit_log(f"start_app_guide({playbook.guide_id}) -> {len(playbook.steps)} steps")
+                return {
+                    "ok": True,
+                    "guide_id": playbook.guide_id,
+                    "app_name": playbook.app_name,
+                    "summary": playbook.summary,
+                    "steps": [
+                        {"step": i + 1, "title": st.title, "instruction": st.instruction, "shortcut": st.shortcut}
+                        for i, st in enumerate(playbook.steps)
+                    ],
+                }
+
+            if name == "check_mail":
+                limit = int(args.get("limit", 5))
+                res = self.plugins.execute_action("mail", "check_mail", {"limit": limit}, guide_only=False)
+                self._emit_log(f"check_mail() -> ok={res.get('ok')}")
+                return res
+
             if name == "task_complete":
                 summary = str(args.get("summary", "Done"))
                 if self.on_state_hint:
@@ -678,16 +789,19 @@ class SkydiveLiveWorker(QObject):
         self,
         controller: SkydiveInputController,
         overlay: Optional[SkydiveOverlayWindow] = None,
+        plugins: Optional[PluginRegistry] = None,
         parent: Optional[QObject] = None,
     ):
         super().__init__(parent)
         self.controller = controller
         self.overlay = overlay
+        self.plugins = plugins or PluginRegistry(controller=controller)
         self.dispatcher = SkydiveToolDispatcher(
             controller=controller,
             overlay=overlay,
             on_action_event=lambda m: self.action_log_sig.emit(m),
             on_state_hint=self._on_tool_state_hint,
+            plugins=self.plugins,
         )
 
         self.model: str = "gemini-4-live"

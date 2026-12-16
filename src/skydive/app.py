@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .audio import SkydiveAudioEngine
 from .live_client import SkydiveLiveWorker
+from .mail_watcher import MailSummary, SkydiveMailWatcher
 from .overlay import SkydiveOverlayWindow
 from .pill import (
     SkydivePillWindow,
@@ -26,6 +27,7 @@ from .pill import (
     load_skydive_config,
     save_skydive_config,
 )
+from .plugins import PluginRegistry
 from .win32 import (
     HumanOverrideMonitor,
     SkydiveInputController,
@@ -93,7 +95,15 @@ class SkydiveAppController(QObject):
             str(self.config.get("speaker_output", "")),
         )
 
-        self.worker = SkydiveLiveWorker(controller=self.controller, overlay=self.overlay, parent=self)
+        self.mail_watcher = SkydiveMailWatcher(parent=self)
+        self.plugins = PluginRegistry(controller=self.controller, mail_watcher=self.mail_watcher)
+
+        self.worker = SkydiveLiveWorker(
+            controller=self.controller,
+            overlay=self.overlay,
+            plugins=self.plugins,
+            parent=self,
+        )
         self.audio.on_mic_chunk = self.worker.push_audio_chunk
 
         # Signals wiring
@@ -107,7 +117,13 @@ class SkydiveAppController(QObject):
         self.pill.mode_changed.connect(self._on_mode_changed)
         self.pill.stop_requested.connect(self._on_stop_clicked)
         self.pill.clear_overlay_requested.connect(self.overlay.clear_all)
-        self.pill.settings_requested.connect(self._open_settings)
+        self.pill.settings_requested.connect(lambda: self._open_settings(0))
+        self.pill.mail_clicked.connect(self._on_mail_button_clicked)
+        self.pill.apps_menu_requested.connect(self._on_apps_menu_requested)
+
+        self.mail_watcher.new_mail_sig.connect(self._on_new_mail)
+        self.mail_watcher.unread_count_sig.connect(self.pill.set_mail_badge)
+        self.mail_watcher.status_sig.connect(self._on_mail_status)
 
         self.audio.mic_level_changed.connect(self.pill.set_mic_level)
         self.worker.audio_out_sig.connect(self.audio.play_pcm)
@@ -144,12 +160,16 @@ class SkydiveAppController(QObject):
         act_toggle.triggered.connect(self.toggle_pill_visibility)
         menu.addAction(act_toggle)
 
+        act_mail = QAction("Check Mail Now", menu)
+        act_mail.triggered.connect(self._on_mail_button_clicked)
+        menu.addAction(act_mail)
+
         act_clear = QAction("Clear Screen Annotations", menu)
         act_clear.triggered.connect(self.overlay.clear_all)
         menu.addAction(act_clear)
 
         act_settings = QAction("Settings...", menu)
-        act_settings.triggered.connect(self._open_settings)
+        act_settings.triggered.connect(lambda: self._open_settings(0))
         menu.addAction(act_settings)
 
         menu.addSeparator()
@@ -159,7 +179,10 @@ class SkydiveAppController(QObject):
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
         self.tray.show()
+
+        self._apply_mail_config()
 
         self.pill.show()
         self.pill.prompt_input.setFocus()
@@ -276,8 +299,134 @@ class SkydiveAppController(QObject):
         self.overlay.set_mode_state("paused", True)
 
     @Slot()
-    def _open_settings(self) -> None:
-        dlg = SkydiveSettingsDialog(self.config, parent=self.pill)
+    def _on_tray_message_clicked(self) -> None:
+        self.pill.show()
+        self.pill.raise_()
+        self.pill.activateWindow()
+        self.pill.set_drawer_open(True)
+
+    def _apply_mail_config(self) -> None:
+        self.mail_watcher.configure(
+            enabled=bool(self.config.get("mail_enabled", False)),
+            host=str(self.config.get("mail_host", "imap.gmail.com")),
+            port=int(self.config.get("mail_port", 993)),
+            email_addr=str(self.config.get("mail_email", "")),
+            folder=str(self.config.get("mail_folder", "INBOX")),
+            poll_sec=int(self.config.get("mail_poll_sec", 60)),
+        )
+
+    @Slot(list)
+    def _on_new_mail(self, messages: list) -> None:
+        if not messages:
+            return
+        latest: MailSummary = messages[-1]
+        if len(messages) == 1:
+            title = f"New Mail from {latest.sender}"
+            body = f"{latest.subject}\n{latest.snippet}".strip()
+        else:
+            title = f"{len(messages)} New Emails Received"
+            body = f"Latest from {latest.sender}: {latest.subject}"
+        self.tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 6500)
+        for msg in messages:
+            self.pill.append_mail_alert(msg.sender, msg.subject, msg.snippet)
+        if self.config.get("mail_banner_alert", True):
+            self.overlay.set_banner(f"✉ {latest.sender}: {latest.subject}")
+
+    @Slot(bool, str)
+    def _on_mail_status(self, ok: bool, msg: str) -> None:
+        if not ok:
+            self.pill.append_transcript("system", msg)
+
+    @Slot()
+    def _on_mail_button_clicked(self) -> None:
+        if not self.config.get("mail_enabled") or not self.config.get("mail_email"):
+            self._open_settings(initial_tab=1)
+            return
+        self.mail_watcher.trigger_check_now()
+        msgs = self.mail_watcher.get_recent_unread(limit=5)
+        self.pill.set_drawer_open(True)
+        if not msgs:
+            self.pill.append_transcript("system", "No unread emails right now.")
+        else:
+            for m in msgs:
+                self.pill.append_mail_alert(m.sender, m.subject, m.snippet)
+
+    @Slot(object)
+    def _on_apps_menu_requested(self, anchor) -> None:
+        menu = QMenu(self.pill)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #131823; color: #E2E8F0; border: 1px solid #334155;
+                border-radius: 8px; padding: 6px; font-family: 'Segoe UI'; font-size: 12px;
+            }
+            QMenu::item { padding: 6px 14px; border-radius: 5px; }
+            QMenu::item:selected { background-color: #2563EB; color: #FFFFFF; }
+            QMenu::separator { height: 1px; background: #263044; margin: 4px 8px; }
+            """
+        )
+
+        guides_menu = menu.addMenu("Visual App Guides (Guide Mode)")
+        guides_menu.setStyleSheet(menu.styleSheet())
+        for guide in self.plugins.list_all_guides():
+            act = guides_menu.addAction(f"{guide.app_name} — {guide.summary[:40]}")
+            act.triggered.connect(lambda _c=False, gid=guide.guide_id: self._launch_guide_playbook(gid))
+
+        quick_menu = menu.addMenu("Quick Plugin Actions")
+        quick_menu.setStyleSheet(menu.styleSheet())
+        quick_items = [
+            ("Check Unread Mail", "mail", "check_mail", {"limit": 5}),
+            ("Windows Settings: Display", "windows_system", "open_settings", {"page": "display"}),
+            ("Windows Settings: Sound", "windows_system", "open_settings", {"page": "sound"}),
+            ("Windows Settings: Bluetooth", "windows_system", "open_settings", {"page": "bluetooth"}),
+            ("Open Downloads Folder", "windows_system", "open_folder", {"folder": "downloads"}),
+            ("Open Default Browser", "browser", "open_url", {"url": "https://www.google.com"}),
+            ("Launch VS Code", "devtools", "launch_dev_app", {"app": "vscode"}),
+            ("Launch Windows Terminal", "devtools", "launch_dev_app", {"app": "terminal"}),
+        ]
+        for label, pid, act_name, params in quick_items:
+            qact = quick_menu.addAction(label)
+            qact.triggered.connect(
+                lambda _c=False, p=pid, a=act_name, pr=params: self._run_quick_plugin_action(p, a, pr)
+            )
+
+        menu.addSeparator()
+        mail_cfg_act = menu.addAction("Configure Mail Alerts...")
+        mail_cfg_act.triggered.connect(lambda: self._open_settings(1))
+
+        pos = anchor.mapToGlobal(anchor.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _launch_guide_playbook(self, guide_id: str) -> None:
+        self.pill._set_mode("Guide")
+        res = self.worker.dispatcher.execute("start_app_guide", {"app_or_topic": guide_id})
+        self.pill.set_drawer_open(True)
+        if res.get("ok"):
+            self.pill.append_transcript("assistant", f"Guide started for {res['app_name']}:")
+            for st in res.get("steps", []):
+                sc = f" [{st['shortcut']}]" if st.get("shortcut") else ""
+                self.pill.append_transcript("system", f"Step {st['step']}: {st['title']}{sc} — {st['instruction']}")
+        else:
+            self.pill.append_transcript("system", str(res.get("error", "Could not start guide.")))
+
+    def _run_quick_plugin_action(self, plugin_id: str, action: str, params: dict) -> None:
+        res = self.plugins.execute_action(plugin_id, action, params, guide_only=False)
+        self.pill.set_drawer_open(True)
+        if plugin_id == "mail" and action == "check_mail" and res.get("ok"):
+            msgs = res.get("messages", [])
+            if not msgs:
+                self.pill.append_transcript("system", "No unread emails found.")
+            for m in msgs:
+                self.pill.append_mail_alert(m.get("from", ""), m.get("subject", ""), m.get("snippet", ""))
+            return
+        if res.get("ok"):
+            self.pill.append_action(f"plugin {plugin_id}.{action} -> OK")
+        else:
+            self.pill.append_transcript("system", str(res.get("error", "Plugin action failed.")))
+
+    @Slot()
+    def _open_settings(self, initial_tab: int = 0) -> None:
+        dlg = SkydiveSettingsDialog(self.config, parent=self.pill, initial_tab=initial_tab)
         if dlg.exec():
             self.config = dlg.get_config(self.config)
             save_skydive_config(self.config)
@@ -285,10 +434,12 @@ class SkydiveAppController(QObject):
                 str(self.config.get("mic_input", "")),
                 str(self.config.get("speaker_output", "")),
             )
-            self.pill.append_transcript("system", "Settings saved (reconnect live session to apply model/voice).")
+            self._apply_mail_config()
+            self.pill.append_transcript("system", "Settings saved.")
 
     @Slot()
     def quit_app(self) -> None:
+        self.mail_watcher.stop()
         self.override_monitor.stop()
         self.worker.stop_session()
         self.audio.shutdown()

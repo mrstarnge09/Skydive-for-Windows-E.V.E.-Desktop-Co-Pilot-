@@ -24,12 +24,20 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from .audio import list_audio_inputs, list_audio_outputs
+from .mail_watcher import (
+    MAIL_PROVIDER_PRESETS,
+    ImapMailClient,
+    load_mail_password,
+    save_mail_password,
+)
 from .overlay import apply_capture_exclusion
 from .paths import CONFIG_PATH
 
@@ -41,6 +49,14 @@ DEFAULT_CONFIG: Dict[str, object] = {
     "mic_input": "",
     "speaker_output": "",
     "auto_listen_on_summon": False,
+    "mail_enabled": False,
+    "mail_provider": "Gmail",
+    "mail_host": "imap.gmail.com",
+    "mail_port": 993,
+    "mail_email": "",
+    "mail_folder": "INBOX",
+    "mail_poll_sec": 60,
+    "mail_banner_alert": True,
 }
 
 
@@ -122,17 +138,20 @@ class SkydiveOrbWidget(QWidget):
 
 
 class SkydiveSettingsDialog(QDialog):
-    """Settings modal for Skydive model, voice, FPS, and audio devices."""
+    """Settings modal for Skydive model, voice, FPS, audio devices, and IMAP mail notifications."""
 
-    def __init__(self, config: Dict[str, object], parent: Optional[QWidget] = None):
+    def __init__(self, config: Dict[str, object], parent: Optional[QWidget] = None, initial_tab: int = 0):
         super().__init__(parent)
         self.setWindowTitle("Skydive for Windows — Settings")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(460)
         self.setStyleSheet(
             """
             QDialog { background-color: #131720; color: #E2E8F0; font-family: 'Segoe UI'; }
+            QTabWidget::pane { border: 1px solid #263044; border-radius: 8px; padding: 6px; background: #161B26; }
+            QTabBar::tab { background: #1E2433; color: #94A3B8; padding: 7px 14px; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 3px; }
+            QTabBar::tab:selected { background: #2563EB; color: #FFFFFF; font-weight: 600; }
             QLabel { color: #CBD5E1; font-size: 12px; }
-            QComboBox, QDoubleSpinBox {
+            QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit {
                 background: #1E2433; color: #F8FAFC; border: 1px solid #334155;
                 border-radius: 6px; padding: 5px 8px;
             }
@@ -146,7 +165,11 @@ class SkydiveSettingsDialog(QDialog):
         )
 
         layout = QVBoxLayout(self)
-        form = QFormLayout()
+        self.tabs = QTabWidget()
+
+        # --- Tab 1: Voice & Vision ---
+        tab_vv = QWidget()
+        form = QFormLayout(tab_vv)
 
         self.model_combo = QComboBox()
         self.model_combo.addItems(["gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview"])
@@ -186,12 +209,98 @@ class SkydiveSettingsDialog(QDialog):
         self.auto_mic_chk.setChecked(bool(config.get("auto_listen_on_summon", False)))
         form.addRow("", self.auto_mic_chk)
 
-        layout.addLayout(form)
+        self.tabs.addTab(tab_vv, "Voice & Vision")
+
+        # --- Tab 2: Mail Alerts (IMAP) ---
+        tab_mail = QWidget()
+        mform = QFormLayout(tab_mail)
+
+        self.mail_enabled_chk = QCheckBox("Enable background incoming mail notifications")
+        self.mail_enabled_chk.setChecked(bool(config.get("mail_enabled", False)))
+        mform.addRow("", self.mail_enabled_chk)
+
+        self.mail_provider_combo = QComboBox()
+        self.mail_provider_combo.addItems(list(MAIL_PROVIDER_PRESETS.keys()))
+        self.mail_provider_combo.setCurrentText(str(config.get("mail_provider", "Gmail")))
+        self.mail_provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        mform.addRow("Provider:", self.mail_provider_combo)
+
+        self.mail_host_edit = QLineEdit(str(config.get("mail_host", "imap.gmail.com")))
+        mform.addRow("IMAP Host:", self.mail_host_edit)
+
+        self.mail_port_spin = QSpinBox()
+        self.mail_port_spin.setRange(1, 65535)
+        self.mail_port_spin.setValue(int(config.get("mail_port", 993)))
+        mform.addRow("IMAP Port:", self.mail_port_spin)
+
+        self.mail_email_edit = QLineEdit(str(config.get("mail_email", "")))
+        self.mail_email_edit.setPlaceholderText("you@gmail.com")
+        mform.addRow("Email:", self.mail_email_edit)
+
+        self.mail_pass_edit = QLineEdit()
+        self.mail_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        existing_pw = load_mail_password()
+        if existing_pw:
+            self.mail_pass_edit.setText(existing_pw)
+        self.mail_pass_edit.setPlaceholderText("App Password (saved in Windows Credential Manager)")
+        mform.addRow("App Password:", self.mail_pass_edit)
+
+        self.mail_folder_edit = QLineEdit(str(config.get("mail_folder", "INBOX")))
+        mform.addRow("Folder:", self.mail_folder_edit)
+
+        self.mail_poll_spin = QSpinBox()
+        self.mail_poll_spin.setRange(15, 600)
+        self.mail_poll_spin.setSingleStep(15)
+        self.mail_poll_spin.setValue(int(config.get("mail_poll_sec", 60)))
+        mform.addRow("Check Every (sec):", self.mail_poll_spin)
+
+        self.mail_banner_chk = QCheckBox("Show on-screen overlay banner for new mail")
+        self.mail_banner_chk.setChecked(bool(config.get("mail_banner_alert", True)))
+        mform.addRow("", self.mail_banner_chk)
+
+        test_row = QHBoxLayout()
+        self.test_mail_btn = QPushButton("Test Mail Connection")
+        self.test_mail_btn.clicked.connect(self._on_test_mail)
+        self.mail_test_lbl = QLabel("")
+        self.mail_test_lbl.setWordWrap(True)
+        test_row.addWidget(self.test_mail_btn)
+        test_row.addWidget(self.mail_test_lbl, 1)
+        mform.addRow("", test_row)
+
+        self.tabs.addTab(tab_mail, "Mail Alerts")
+        if 0 <= initial_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(initial_tab)
+
+        layout.addWidget(self.tabs)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _on_provider_changed(self, provider: str) -> None:
+        host, port = MAIL_PROVIDER_PRESETS.get(provider, ("", 993))
+        if host:
+            self.mail_host_edit.setText(host)
+        self.mail_port_spin.setValue(port)
+
+    def _on_test_mail(self) -> None:
+        host = self.mail_host_edit.text().strip()
+        port = int(self.mail_port_spin.value())
+        user = self.mail_email_edit.text().strip()
+        pw = self.mail_pass_edit.text()
+        folder = self.mail_folder_edit.text().strip() or "INBOX"
+        if not host or not user or not pw:
+            self.mail_test_lbl.setStyleSheet("color: #FBBF24; font-size: 11px;")
+            self.mail_test_lbl.setText("Enter host, email, and app password first.")
+            return
+        try:
+            ok, msg, _cnt = ImapMailClient(host, port, user, pw, folder).test_connection()
+            self.mail_test_lbl.setStyleSheet("color: #34D399; font-size: 11px;" if ok else "color: #F87171; font-size: 11px;")
+            self.mail_test_lbl.setText(msg)
+        except Exception as exc:
+            self.mail_test_lbl.setStyleSheet("color: #F87171; font-size: 11px;")
+            self.mail_test_lbl.setText(str(exc))
 
     def get_config(self, base: Dict[str, object]) -> Dict[str, object]:
         out = dict(base)
@@ -201,6 +310,17 @@ class SkydiveSettingsDialog(QDialog):
         out["mic_input"] = self.mic_combo.currentData() or ""
         out["speaker_output"] = self.spk_combo.currentData() or ""
         out["auto_listen_on_summon"] = self.auto_mic_chk.isChecked()
+        out["mail_enabled"] = self.mail_enabled_chk.isChecked()
+        out["mail_provider"] = self.mail_provider_combo.currentText()
+        out["mail_host"] = self.mail_host_edit.text().strip()
+        out["mail_port"] = int(self.mail_port_spin.value())
+        out["mail_email"] = self.mail_email_edit.text().strip()
+        out["mail_folder"] = self.mail_folder_edit.text().strip() or "INBOX"
+        out["mail_poll_sec"] = int(self.mail_poll_spin.value())
+        out["mail_banner_alert"] = self.mail_banner_chk.isChecked()
+        pw = self.mail_pass_edit.text()
+        if pw and out["mail_email"]:
+            save_mail_password(str(out["mail_email"]), pw)
         return out
 
 
@@ -219,8 +339,10 @@ class SkydivePillWindow(QWidget):
     stop_requested = Signal()
     clear_overlay_requested = Signal()
     settings_requested = Signal()
+    mail_clicked = Signal()
+    apps_menu_requested = Signal(object)
 
-    COLLAPSED_WIDTH = 740
+    COLLAPSED_WIDTH = 830
     COLLAPSED_HEIGHT = 56
     EXPANDED_HEIGHT = 276
 
@@ -230,6 +352,7 @@ class SkydivePillWindow(QWidget):
         self._drawer_open: bool = False
         self._mic_on: bool = False
         self._vision_on: bool = True
+        self._mail_unread: int = 0
         self._mode: str = initial_mode if initial_mode in ("Auto", "Act", "Guide") else "Auto"
         self._state: str = "idle"
 
@@ -341,6 +464,20 @@ class SkydivePillWindow(QWidget):
         self.stop_btn.clicked.connect(self.stop_requested.emit)
         cap_layout.addWidget(self.stop_btn)
 
+        self.mail_btn = QPushButton("Mail")
+        self.mail_btn.setToolTip("Check mail / configure incoming mail alerts")
+        self.mail_btn.setFixedHeight(30)
+        self.mail_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mail_btn.clicked.connect(self.mail_clicked.emit)
+        cap_layout.addWidget(self.mail_btn)
+
+        self.apps_btn = QPushButton("Apps")
+        self.apps_btn.setToolTip("Plugins & interactive multi-app Guides")
+        self.apps_btn.setFixedHeight(30)
+        self.apps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apps_btn.clicked.connect(lambda: self.apps_menu_requested.emit(self.apps_btn))
+        cap_layout.addWidget(self.apps_btn)
+
         self.drawer_btn = QPushButton("▾")
         self.drawer_btn.setToolTip("Expand / collapse live activity")
         self.drawer_btn.setFixedSize(28, 28)
@@ -447,6 +584,26 @@ class SkydivePillWindow(QWidget):
             "QPushButton:hover { background: #EF4444; }"
         )
 
+        if self._mail_unread > 0:
+            self.mail_btn.setText(f"Mail {self._mail_unread}")
+            mail_bg = "rgba(245, 158, 11, 0.28)"
+            mail_bd = "rgba(251, 191, 36, 0.85)"
+            mail_fg = "#FDE68A"
+        else:
+            self.mail_btn.setText("Mail")
+            mail_bg = "rgba(30, 41, 59, 0.9)"
+            mail_bd = "rgba(148,163,184,0.22)"
+            mail_fg = "#CBD5E1"
+        self.mail_btn.setStyleSheet(
+            f"QPushButton {{ background: {mail_bg}; color: {mail_fg}; border: 1px solid {mail_bd}; border-radius: 15px; padding: 0 10px; font-size: 11.5px; font-weight: 600; }}"
+            "QPushButton:hover { background: rgba(51,65,85,0.95); color: #FFFFFF; }"
+        )
+
+        self.apps_btn.setStyleSheet(
+            "QPushButton { background: rgba(99, 102, 241, 0.22); color: #E0E7FF; border: 1px solid rgba(129, 140, 248, 0.55); border-radius: 15px; padding: 0 10px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(99, 102, 241, 0.38); color: #FFFFFF; }"
+        )
+
         icon_style = (
             "QPushButton { background: rgba(30,41,59,0.85); color: #CBD5E1; border: none; border-radius: 14px; font-size: 13px; }"
             "QPushButton:hover { background: rgba(51,65,85,0.95); color: #FFFFFF; }"
@@ -524,6 +681,21 @@ class SkydivePillWindow(QWidget):
     def append_action(self, action_text: str) -> None:
         escaped = action_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.log_view.append(f'<span style="color:#94A3B8; font-size:11px;">  ⚡ {escaped}</span>')
+
+    @Slot(int)
+    def set_mail_badge(self, unread_count: int) -> None:
+        self._mail_unread = max(0, int(unread_count))
+        self._refresh_button_styles()
+
+    @Slot(str, str, str)
+    def append_mail_alert(self, sender: str, subject: str, snippet: str = "") -> None:
+        if not self._drawer_open:
+            self.set_drawer_open(True)
+        esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        line = f'<span style="color:#FBBF24; font-weight:600;">✉ {esc(sender)}:</span> {esc(subject)}'
+        if snippet:
+            line += f' <span style="color:#94A3B8; font-size:11px;">— {esc(snippet)}</span>'
+        self.log_view.append(line)
 
     # Dragging the pill around the screen
     def mousePressEvent(self, event) -> None:
