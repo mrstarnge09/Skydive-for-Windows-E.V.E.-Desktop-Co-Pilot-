@@ -35,6 +35,7 @@ from .audio import list_audio_inputs, list_audio_outputs
 from .mail_watcher import (
     MAIL_PROVIDER_PRESETS,
     ImapMailClient,
+    format_imap_error,
     load_mail_password,
     save_mail_password,
 )
@@ -242,8 +243,13 @@ class SkydiveSettingsDialog(QDialog):
         existing_pw = load_mail_password()
         if existing_pw:
             self.mail_pass_edit.setText(existing_pw)
-        self.mail_pass_edit.setPlaceholderText("App Password (saved in Windows Credential Manager)")
+        self.mail_pass_edit.setPlaceholderText("16-char App Password (not your regular login password)")
         mform.addRow("App Password:", self.mail_pass_edit)
+
+        pw_hint = QLabel("Gmail needs 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords).")
+        pw_hint.setWordWrap(True)
+        pw_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        mform.addRow("", pw_hint)
 
         self.mail_folder_edit = QLineEdit(str(config.get("mail_folder", "INBOX")))
         mform.addRow("Folder:", self.mail_folder_edit)
@@ -300,7 +306,7 @@ class SkydiveSettingsDialog(QDialog):
             self.mail_test_lbl.setText(msg)
         except Exception as exc:
             self.mail_test_lbl.setStyleSheet("color: #F87171; font-size: 11px;")
-            self.mail_test_lbl.setText(str(exc))
+            self.mail_test_lbl.setText(format_imap_error(exc, host))
 
     def get_config(self, base: Dict[str, object]) -> Dict[str, object]:
         out = dict(base)

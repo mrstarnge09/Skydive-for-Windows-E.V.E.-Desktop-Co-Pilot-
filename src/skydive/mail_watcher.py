@@ -189,6 +189,28 @@ class MailSummary:
     snippet: str = ""
 
 
+def format_imap_error(exc: Exception, host: str = "") -> str:
+    """Turn raw imaplib bytes/exception into a clean, actionable error message."""
+    raw = exc.args[0] if getattr(exc, "args", None) else str(exc)
+    if isinstance(raw, bytes):
+        msg = raw.decode("utf-8", errors="replace").strip()
+    else:
+        msg = str(raw).strip()
+    low = msg.lower()
+    if "authenticationfailed" in low or "invalid credentials" in low or "login failed" in low:
+        if "gmail" in host.lower():
+            return (
+                "Gmail login rejected: regular passwords do not work over IMAP. "
+                "Enable 2-Step Verification and use a 16-character Google App Password "
+                "(myaccount.google.com/apppasswords)."
+            )
+        return (
+            "Mail login rejected (Invalid credentials). Check your email/username and "
+            "use an App Password if 2-Step Verification is enabled."
+        )
+    return msg or type(exc).__name__
+
+
 class ImapMailClient:
     """Stateless IMAP SSL helper for checking unread counts and fetching new messages."""
 
@@ -196,7 +218,12 @@ class ImapMailClient:
         self.host = host.strip()
         self.port = int(port)
         self.username = username.strip()
-        self.password = password
+        clean_pw = password.strip()
+        if "gmail" in self.host.lower():
+            no_space = clean_pw.replace(" ", "")
+            if len(no_space) == 16 and no_space.isalnum():
+                clean_pw = no_space
+        self.password = clean_pw
         self.folder = folder.strip() or "INBOX"
 
     def _connect(self, timeout: float = 15.0) -> imaplib.IMAP4_SSL:
@@ -286,6 +313,8 @@ class SkydiveMailWatcher(QObject):
         self._lock = threading.Lock()
         self._recent_cache: List[MailSummary] = []
         self._last_uid: int = self._load_last_uid()
+        self._last_error: str = ""
+        self.last_check_ok: bool = True
 
     def _load_last_uid(self) -> int:
         try:
@@ -328,6 +357,9 @@ class SkydiveMailWatcher(QObject):
             # Account changed; reset baseline so next poll captures current inbox baseline
             self._last_uid = 0
 
+        self._last_error = ""
+        self.last_check_ok = True
+
         if self.enabled:
             self.start()
             self._wake_event.set()
@@ -368,10 +400,16 @@ class SkydiveMailWatcher(QObject):
                 total, _high, msgs = client.fetch_unseen(after_uid=0, limit=limit)
                 with self._lock:
                     self._recent_cache = msgs
+                self.last_check_ok = True
+                self._last_error = ""
                 self.unread_count_sig.emit(total)
                 return list(reversed(msgs))
             except Exception as exc:
-                self.status_sig.emit(False, f"Mail check failed: {exc}")
+                self.last_check_ok = False
+                friendly = format_imap_error(exc, self.host)
+                self._last_error = friendly
+                self.status_sig.emit(False, f"Mail check failed: {friendly}")
+                return []
         with self._lock:
             return list(reversed(self._recent_cache[:limit]))
 
@@ -381,10 +419,16 @@ class SkydiveMailWatcher(QObject):
             self._wake_event.wait(timeout=float(self.poll_sec))
             self._wake_event.clear()
 
+    def _emit_error_once(self, msg: str) -> None:
+        self.last_check_ok = False
+        if msg != self._last_error:
+            self._last_error = msg
+            self.status_sig.emit(False, msg)
+
     def _run_single_poll(self) -> None:
         pw = load_mail_password()
         if not self.host or not self.email_addr or not pw:
-            self.status_sig.emit(False, "Mail watcher waiting for credentials (set in Settings or SKYDIVE_MAIL_PASSWORD).")
+            self._emit_error_once("Mail watcher waiting for credentials (set in Settings or SKYDIVE_MAIL_PASSWORD).")
             return
 
         client = ImapMailClient(self.host, self.port, self.email_addr, pw, self.folder)
@@ -397,6 +441,8 @@ class SkydiveMailWatcher(QObject):
                 self._save_last_uid(highest_uid, account_key)
                 with self._lock:
                     self._recent_cache = msgs
+                self.last_check_ok = True
+                self._last_error = ""
                 self.unread_count_sig.emit(total)
                 self.status_sig.emit(True, f"Mail ready ({total} unread in {self.folder}).")
                 return
@@ -410,6 +456,8 @@ class SkydiveMailWatcher(QObject):
                 with self._lock:
                     self._recent_cache = (self._recent_cache + new_msgs)[-10:]
                 self.new_mail_sig.emit(new_msgs)
+            self.last_check_ok = True
+            self._last_error = ""
             self.status_sig.emit(True, f"Mail synced ({total} unread).")
         except Exception as exc:
-            self.status_sig.emit(False, f"Mail error: {exc}")
+            self._emit_error_once(format_imap_error(exc, self.host))

@@ -23,7 +23,7 @@ from skydive.live_client import (  # noqa: E402
     build_system_instruction,
     build_tool_declarations,
 )
-from skydive.mail_watcher import parse_email_message  # noqa: E402
+from skydive.mail_watcher import ImapMailClient, format_imap_error, parse_email_message  # noqa: E402
 from skydive.memory import EveMemoryManager  # noqa: E402
 from skydive.overlay import OverlayAnnotation, SkydiveOverlayWindow  # noqa: E402
 from skydive.pill import SkydivePillWindow, SkydiveSettingsDialog, load_skydive_config  # noqa: E402
@@ -241,6 +241,11 @@ def test_mail_parser_and_plugins():
     assert "GitHub" in summary.sender
     assert "PR Merged" in summary.subject
     assert "merged cleanly" in summary.snippet
+
+    gmail_client = ImapMailClient("imap.gmail.com", 993, "you@gmail.com", "abcd efgh ijkl mnop")
+    assert gmail_client.password == "abcdefghijklmnop"
+    friendly_err = format_imap_error(Exception(b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)"), "imap.gmail.com")
+    assert "App Password" in friendly_err and "myaccount.google.com/apppasswords" in friendly_err
 
     ctrl = MagicMock(spec=SkydiveInputController)
     ctrl.abort_event = MagicMock()

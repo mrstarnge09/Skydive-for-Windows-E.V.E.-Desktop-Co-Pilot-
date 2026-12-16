@@ -345,6 +345,8 @@ class SkydiveAppController(QObject):
         self.mail_watcher.trigger_check_now()
         msgs = self.mail_watcher.get_recent_unread(limit=5)
         self.pill.set_drawer_open(True)
+        if not self.mail_watcher.last_check_ok:
+            return
         if not msgs:
             self.pill.append_transcript("system", "No unread emails right now.")
         else:
