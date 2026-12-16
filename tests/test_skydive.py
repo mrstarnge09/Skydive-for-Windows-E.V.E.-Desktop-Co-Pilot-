@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 from PySide6.QtWidgets import QApplication
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
@@ -18,6 +19,7 @@ if str(SRC_DIR) not in sys.path:
 
 from skydive.live_client import (  # noqa: E402
     SkydiveToolDispatcher,
+    build_setup_payload,
     build_system_instruction,
     build_tool_declarations,
 )
@@ -28,9 +30,12 @@ from skydive.win32 import (  # noqa: E402
     MonitorRect,
     SkydiveInputController,
     capture_monitor_jpeg,
+    compute_screen_diff,
+    inspect_foreground_ui,
     is_text_safe,
     norm_box_to_screen,
     norm_to_screen,
+    screen_box_to_norm,
 )
 
 
@@ -92,6 +97,8 @@ def test_tool_declarations_and_prompts():
     names = {d["name"] for d in decls}
     for required in (
         "click",
+        "click_element",
+        "inspect_ui_elements",
         "type_text",
         "hotkey",
         "scroll",
@@ -102,10 +109,52 @@ def test_tool_declarations_and_prompts():
         "task_complete",
     ):
         assert required in names, f"Missing tool {required}"
+    assert all(d.get("behavior") == "NON_BLOCKING" for d in decls)
+
+    setup_new = build_setup_payload("gemini-4-live", "Kore", "Auto")
+    assert setup_new["setup"]["contextWindowCompression"] == {"slidingWindow": {}}
+    assert setup_new["setup"]["sessionResumption"] == {}
+    assert setup_new["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] == 260
+
+    setup_resume = build_setup_payload("gemini-4-live", "Kore", "Act", resume_handle="abc-123")
+    assert setup_resume["setup"]["sessionResumption"] == {"handle": "abc-123"}
+
     for m in ("Auto", "Act", "Guide"):
         instr = build_system_instruction(m)
         assert m.upper() in instr.upper()
-    print(f"✅ [Test] Tool declarations ({len(decls)} tools) & mode system prompts passed.")
+    print(f"✅ [Test] Tool declarations ({len(decls)} NON_BLOCKING tools) & setup payload passed.")
+
+
+def test_screen_diff_and_uia_elements():
+    rect = MonitorRect(left=0, top=0, width=1920, height=1080)
+    nx, ny, nw, nh, cx, cy = screen_box_to_norm(960, 540, 192, 108, rect)
+    assert (nx, ny, nw, nh, cx, cy) == (500, 500, 100, 100, 550, 550)
+
+    a = np.zeros((180, 320), dtype=np.float32)
+    b = np.zeros((180, 320), dtype=np.float32)
+    assert compute_screen_diff(a, b) == 0.0
+    b[20:60, 20:100] = 255.0
+    assert compute_screen_diff(a, b) > SkydiveToolDispatcher.SCREEN_CHANGE_THRESHOLD
+
+    ctrl = SkydiveInputController()
+    ctrl._ui_cache = {1: {"id": 1, "role": "Button", "name": "Save", "cx": 420, "cy": 310}}
+    ctrl.click = MagicMock(return_value=(800, 330))
+    disp = SkydiveToolDispatcher(controller=ctrl, verify_screen_diff=True)
+    disp._grab_thumb = MagicMock(side_effect=[a, a.copy()])
+
+    res_unchanged = disp.execute("click_element", {"element_id": 1})
+    assert res_unchanged["ok"] is True
+    assert res_unchanged["screen_changed"] is False
+    assert "No visible change detected" in res_unchanged["note"]
+
+    res_missing = disp.execute("click_element", {"element_id": 99})
+    assert res_missing["ok"] is False
+
+    if not (os.environ.get("QT_QPA_PLATFORM") == "offscreen" or os.environ.get("CI")):
+        uia = inspect_foreground_ui(monitor_index=1)
+        assert uia.get("ok") is True and isinstance(uia.get("elements"), list)
+        print(f"✅ [Test] Live Windows UIAutomation scanned {uia.get('count', 0)} controls in '{uia.get('window', '')}'.")
+    print("✅ [Test] Screen-diff guard, click_element cache, and UIA normalization passed.")
 
 
 def test_memory_roundtrip(tmp_path: Path | None = None):
@@ -175,6 +224,7 @@ def run_all():
     test_safety_interlocks()
     test_guide_mode_blocks_actions_allows_annotations()
     test_tool_declarations_and_prompts()
+    test_screen_diff_and_uia_elements()
     test_memory_roundtrip()
     test_screen_capture()
     test_qt_ui_components()

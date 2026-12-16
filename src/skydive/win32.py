@@ -6,9 +6,11 @@ PACKAGE: skydive.win32
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 import io
+import json
 import logging
 import math
 import os
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import mss
+import numpy as np
 from PIL import Image
 from pynput import keyboard, mouse
 
@@ -293,6 +296,164 @@ def capture_monitor_jpeg(
         return buf.getvalue(), rect
 
 
+def capture_thumb_gray(monitor_index: int = 1, width: int = 320, height: int = 180) -> Optional[np.ndarray]:
+    """Capture a lightweight grayscale thumbnail for fast pre/post-action diff checks."""
+    try:
+        with mss.mss() as sct:
+            idx = monitor_index if monitor_index < len(sct.monitors) else 0
+            raw = sct.grab(sct.monitors[idx])
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            thumb = img.convert("L").resize((width, height), Image.Resampling.NEAREST)
+            return np.asarray(thumb, dtype=np.float32)
+    except Exception:
+        return None
+
+
+def compute_screen_diff(before: Optional[np.ndarray], after: Optional[np.ndarray]) -> float:
+    """Return normalized mean absolute intensity delta [0.0 .. 1.0] between two thumbnails."""
+    if before is None or after is None or before.shape != after.shape:
+        return 1.0
+    return float(np.mean(np.abs(before - after)) / 255.0)
+
+
+def screen_box_to_norm(
+    left: float, top: float, width: float, height: float, rect: MonitorRect
+) -> Tuple[int, int, int, int, int, int]:
+    """Convert physical pixel bounds to normalized 0..1000 (x, y, w, h, cx, cy)."""
+    mw = max(1.0, float(rect.width))
+    mh = max(1.0, float(rect.height))
+    nx = int(round(max(0.0, min(1000.0, ((left - rect.left) / mw) * 1000.0))))
+    ny = int(round(max(0.0, min(1000.0, ((top - rect.top) / mh) * 1000.0))))
+    nw = max(1, int(round(max(0.0, min(1000.0, (width / mw) * 1000.0)))))
+    nh = max(1, int(round(max(0.0, min(1000.0, (height / mh) * 1000.0)))))
+    cx = max(0, min(1000, nx + nw // 2))
+    cy = max(0, min(1000, ny + nh // 2))
+    return nx, ny, nw, nh, cx, cy
+
+
+def _build_uia_ps_script(hwnd_int: int, max_scan: int = 450) -> str:
+    return rf"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$wpf = [IO.Path]::Combine([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory(), 'WPF')
+foreach ($lib in 'WindowsBase', 'UIAutomationTypes', 'UIAutomationClient') {{
+    [void][Reflection.Assembly]::LoadFrom([IO.Path]::Combine($wpf, $lib + '.dll'))
+}}
+$win = [System.Windows.Automation.AutomationElement]::FromHandle([System.IntPtr]{int(hwnd_int)})
+if ($win -eq $null) {{ Write-Output '[]'; exit 0 }}
+$cache = [System.Windows.Automation.CacheRequest]::new()
+$cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$cache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+$cache.Push()
+try {{
+    $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+}} finally {{
+    $cache.Pop()
+}}
+$allowed = @('Button','MenuItem','Edit','TabItem','Hyperlink','CheckBox','RadioButton','ComboBox','ListItem','TreeItem','Document','Slider')
+$items = New-Object System.Collections.Generic.List[object]
+$limit = [Math]::Min($all.Count, {int(max_scan)})
+for ($i = 0; $i -lt $limit; $i++) {{
+    $c = $all.Item($i).Cached
+    if ($c.IsOffscreen -or -not $c.IsEnabled) {{ continue }}
+    $role = $c.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    if ($allowed -notcontains $role) {{ continue }}
+    $r = $c.BoundingRectangle
+    if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height) -or $r.Width -lt 6 -or $r.Height -lt 6) {{ continue }}
+    $name = ($c.Name + '').Trim()
+    if (-not $name -and $role -notin @('Edit','Document','ComboBox')) {{ continue }}
+    $items.Add([pscustomobject]@{{
+        role = $role
+        name = $(if ($name.Length -gt 64) {{ $name.Substring(0, 64) }} else {{ $name }})
+        left = [Math]::Round($r.Left, 1)
+        top = [Math]::Round($r.Top, 1)
+        width = [Math]::Round($r.Width, 1)
+        height = [Math]::Round($r.Height, 1)
+    }})
+}}
+if ($items.Count -eq 0) {{ Write-Output '[]' }} else {{ $items | ConvertTo-Json -Compress }}
+"""
+
+
+def inspect_foreground_ui(
+    monitor_index: int = 1, filter_text: str = "", max_elements: int = 45, timeout: float = 3.5
+) -> Dict[str, Any]:
+    """Query Windows UIAutomation on the foreground window and return normalized 0..1000 elements."""
+    if os.name != "nt":
+        return {"ok": False, "error": "UIAutomation is only supported on Windows.", "elements": []}
+
+    hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+    if not hwnd:
+        return {"ok": False, "error": "No foreground window detected.", "elements": []}
+
+    ln = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+    title_buf = ctypes.create_unicode_buffer(max(1, ln + 1))
+    if ln > 0:
+        ctypes.windll.user32.GetWindowTextW(hwnd, title_buf, ln + 1)
+    win_title = title_buf.value.strip()
+
+    ps = _build_uia_ps_script(hwnd)
+    enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-EncodedCommand", enc],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "window": win_title, "error": "UIAutomation query timed out.", "elements": []}
+    except Exception as exc:
+        return {"ok": False, "window": win_title, "error": str(exc), "elements": []}
+
+    if proc.returncode != 0:
+        return {"ok": False, "window": win_title, "error": proc.stderr.strip() or "UIAutomation failed.", "elements": []}
+
+    raw_out = (proc.stdout or "").strip() or "[]"
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return {"ok": False, "window": win_title, "error": "Invalid UIAutomation JSON output.", "elements": []}
+
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+
+    rect = get_monitor_rect(monitor_index)
+    q = filter_text.strip().lower()
+    elements: List[Dict[str, Any]] = []
+    for idx, item in enumerate(parsed, start=1):
+        name = str(item.get("name", ""))
+        role = str(item.get("role", ""))
+        if q and q not in name.lower() and q not in role.lower():
+            continue
+        nx, ny, nw, nh, cx, cy = screen_box_to_norm(
+            float(item.get("left", 0)),
+            float(item.get("top", 0)),
+            float(item.get("width", 0)),
+            float(item.get("height", 0)),
+            rect,
+        )
+        elements.append(
+            {
+                "id": len(elements) + 1,
+                "role": role,
+                "name": name,
+                "cx": cx,
+                "cy": cy,
+                "box": [nx, ny, nw, nh],
+            }
+        )
+        if len(elements) >= max_elements:
+            break
+
+    return {"ok": True, "window": win_title, "count": len(elements), "elements": elements}
+
+
 def is_text_safe(text: str) -> Tuple[bool, str]:
     """Validate typed text or shell-like commands against safety interlocks."""
     if StarkSafetyGuardrails is not None:
@@ -340,6 +501,7 @@ class SkydiveInputController:
         self.last_synthetic_pos: Optional[Tuple[int, int]] = None
         self.last_synthetic_ts: float = 0.0
         self.abort_event = threading.Event()
+        self._ui_cache: Dict[int, Dict[str, Any]] = {}
 
     def request_abort(self) -> None:
         self.abort_event.set()
@@ -613,6 +775,28 @@ class SkydiveInputController:
 
         EnumWindows(EnumWindowsProc(cb), 0)
         return results
+
+    def get_foreground_window_title(self) -> str:
+        if os.name != "nt":
+            return ""
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        ln = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        if ln <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(ln + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, ln + 1)
+        return buf.value.strip()
+
+    def inspect_ui_elements(self, filter_text: str = "") -> Dict[str, Any]:
+        res = inspect_foreground_ui(monitor_index=self.monitor_index, filter_text=filter_text)
+        if res.get("ok"):
+            self._ui_cache = {int(el["id"]): el for el in res.get("elements", [])}
+        return res
+
+    def get_cached_element(self, element_id: int) -> Optional[Dict[str, Any]]:
+        return self._ui_cache.get(int(element_id))
 
     def focus_window(self, title_query: str) -> Tuple[bool, str]:
         q = title_query.strip().lower()

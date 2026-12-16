@@ -22,7 +22,12 @@ from PySide6.QtCore import QObject, Signal
 
 from .memory import EveMemoryManager
 from .overlay import OverlayAnnotation, SkydiveOverlayWindow
-from .win32 import SkydiveInputController, capture_monitor_jpeg
+from .win32 import (
+    SkydiveInputController,
+    capture_monitor_jpeg,
+    capture_thumb_gray,
+    compute_screen_diff,
+)
 
 GEMINI_LIVE_WS = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -31,6 +36,7 @@ GEMINI_LIVE_WS = (
 
 ACT_TOOLS = {
     "click",
+    "click_element",
     "move_cursor",
     "drag",
     "scroll",
@@ -42,6 +48,18 @@ ACT_TOOLS = {
     "wait_seconds",
 }
 
+MUTATING_ACT_TOOLS = {
+    "click",
+    "click_element",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "open_app",
+    "focus_window",
+}
+
 GUIDE_TOOLS = {
     "highlight_box",
     "circle_target",
@@ -49,13 +67,14 @@ GUIDE_TOOLS = {
     "show_guide_banner",
     "clear_annotations",
     "list_windows",
+    "inspect_ui_elements",
     "task_complete",
 }
 
 
 def build_tool_declarations() -> List[Dict[str, Any]]:
-    """Return Gemini Live functionDeclarations for desktop control + visual annotations."""
-    return [
+    """Return Gemini Live NON_BLOCKING functionDeclarations for desktop control + visual annotations."""
+    decls = [
         {
             "name": "click",
             "description": "Move cursor smoothly and click on the desktop using 0..1000 normalized screen coordinates.",
@@ -173,6 +192,35 @@ def build_tool_declarations() -> List[Dict[str, Any]]:
             "parameters": {"type": "OBJECT", "properties": {}},
         },
         {
+            "name": "inspect_ui_elements",
+            "description": (
+                "Inspect interactive UI controls in the active Windows foreground window via UI Automation. "
+                "Returns element IDs, roles, names, and exact 0..1000 normalized center/box coordinates."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "filter_text": {
+                        "type": "STRING",
+                        "description": "Optional case-insensitive filter matching element name or control role.",
+                    },
+                },
+            },
+        },
+        {
+            "name": "click_element",
+            "description": "Click an element ID returned by the most recent inspect_ui_elements call.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "element_id": {"type": "INTEGER", "description": "Element ID from inspect_ui_elements."},
+                    "button": {"type": "STRING", "description": "'left' or 'right'. Default 'left'."},
+                    "clicks": {"type": "INTEGER", "description": "1 for single click, 2 for double click."},
+                },
+                "required": ["element_id"],
+            },
+        },
+        {
             "name": "wait_seconds",
             "description": "Pause briefly for UI/page load (0.2 to 5.0 seconds).",
             "parameters": {
@@ -258,6 +306,39 @@ def build_tool_declarations() -> List[Dict[str, Any]]:
             },
         },
     ]
+    for d in decls:
+        d["behavior"] = "NON_BLOCKING"
+    return decls
+
+
+def build_setup_payload(
+    model: str,
+    voice_name: str,
+    mode: str,
+    resume_handle: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build Gemini Live setup message with sliding compression, session resumption, and fast VAD."""
+    model_id = model if model.startswith("models/") else f"models/{model}"
+    return {
+        "setup": {
+            "model": model_id,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+                },
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {"silenceDurationMs": 260}
+            },
+            "contextWindowCompression": {"slidingWindow": {}},
+            "sessionResumption": {"handle": resume_handle} if resume_handle else {},
+            "systemInstruction": {"parts": [{"text": build_system_instruction(mode)}]},
+            "tools": [{"functionDeclarations": build_tool_declarations()}],
+        }
+    }
 
 
 def build_system_instruction(mode: str) -> str:
@@ -285,8 +366,8 @@ def build_system_instruction(mode: str) -> str:
         "RULES:\n"
         "1. Be fast, direct, and concise. Speak naturally in short sentences—avoid long monologues.\n"
         "2. All coordinates are normalized 0..1000 on the primary monitor: (0,0) is top-left, (1000,1000) is bottom-right.\n"
-        "3. Look carefully at the latest screen frame before clicking or annotating. Aim for the center of buttons/inputs.\n"
-        "4. If an action misses or a dialog appears, adjust immediately from the next screen frame.\n"
+        "3. Look carefully at the latest screen frame before clicking or annotating. Call inspect_ui_elements when you want exact Windows control bounds/IDs (and click_element to click by ID).\n"
+        "4. Check tool results: if screen_changed is false, inspect the updated screen or call inspect_ui_elements before repeating an action.\n"
         "5. Never perform destructive operations (deleting files, formatting disks, closing unsaved work with Alt+F4).\n"
         "6. Call task_complete once the goal is achieved.\n"
         f"{mode_rules}"
@@ -296,19 +377,43 @@ def build_system_instruction(mode: str) -> str:
 class SkydiveToolDispatcher:
     """Executes tool calls safely according to current mode ('Auto', 'Act', 'Guide')."""
 
+    SCREEN_CHANGE_THRESHOLD = 0.004
+
     def __init__(
         self,
         controller: SkydiveInputController,
         overlay: Optional[SkydiveOverlayWindow] = None,
         on_action_event: Optional[Callable[[str], None]] = None,
         on_state_hint: Optional[Callable[[str], None]] = None,
+        verify_screen_diff: bool = True,
     ):
         self.controller = controller
         self.overlay = overlay
         self.on_action_event = on_action_event
         self.on_state_hint = on_state_hint
+        self.verify_screen_diff = verify_screen_diff
         self.mode: str = "Auto"
         self.paused: bool = False
+
+    def _grab_thumb(self):
+        if not self.verify_screen_diff or not isinstance(self.controller, SkydiveInputController):
+            return None
+        return capture_thumb_gray(self.controller.monitor_index)
+
+    def _attach_screen_diff(self, res: Dict[str, Any], before_thumb) -> Dict[str, Any]:
+        if before_thumb is None or not res.get("ok"):
+            return res
+        time.sleep(0.12)
+        after_thumb = self._grab_thumb()
+        if after_thumb is None:
+            return res
+        diff = compute_screen_diff(before_thumb, after_thumb)
+        changed = diff >= self.SCREEN_CHANGE_THRESHOLD
+        res["screen_changed"] = changed
+        res["diff_score"] = round(diff, 4)
+        if not changed:
+            res["note"] = "No visible change detected. Inspect the updated frame or call inspect_ui_elements before repeating."
+        return res
 
     def set_mode(self, mode: str) -> None:
         if mode in ("Auto", "Act", "Guide"):
@@ -335,6 +440,8 @@ class SkydiveToolDispatcher:
             }
 
         try:
+            before_thumb = self._grab_thumb() if name in MUTATING_ACT_TOOLS else None
+
             if name == "click":
                 nx, ny = float(args["x"]), float(args["y"])
                 btn = str(args.get("button", "left")).lower()
@@ -345,7 +452,26 @@ class SkydiveToolDispatcher:
                 px, py = self.controller.click(nx, ny, button=btn, clicks=clicks)
                 self._emit_ripple(nx, ny, label=reason or f"{btn} click", color="emerald")
                 self._emit_log(f"click({int(nx)}, {int(ny)}, {btn}x{clicks}) {reason}".strip())
-                return {"ok": True, "screen_px": [px, py]}
+                return self._attach_screen_diff({"ok": True, "screen_px": [px, py]}, before_thumb)
+
+            if name == "click_element":
+                eid = int(args["element_id"])
+                el = self.controller.get_cached_element(eid)
+                if not el:
+                    return {"ok": False, "error": f"Unknown element_id {eid}. Call inspect_ui_elements first."}
+                nx, ny = float(el["cx"]), float(el["cy"])
+                btn = str(args.get("button", "left")).lower()
+                clicks = max(1, min(3, int(args.get("clicks", 1))))
+                label = str(el.get("name") or el.get("role") or f"#{eid}")
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                px, py = self.controller.click(nx, ny, button=btn, clicks=clicks)
+                self._emit_ripple(nx, ny, label=label, color="emerald")
+                self._emit_log(f"click_element(#{eid} {label!r} @ {int(nx)},{int(ny)})")
+                return self._attach_screen_diff(
+                    {"ok": True, "element_id": eid, "name": label, "screen_px": [px, py]},
+                    before_thumb,
+                )
 
             if name == "move_cursor":
                 nx, ny = float(args["x"]), float(args["y"])
@@ -363,7 +489,7 @@ class SkydiveToolDispatcher:
                 p1, p2 = self.controller.drag(x1, y1, x2, y2)
                 self._emit_ripple(x2, y2, label="drop", color="emerald")
                 self._emit_log(f"drag({int(x1)},{int(y1)} -> {int(x2)},{int(y2)})")
-                return {"ok": True, "from_px": list(p1), "to_px": list(p2)}
+                return self._attach_screen_diff({"ok": True, "from_px": list(p1), "to_px": list(p2)}, before_thumb)
 
             if name == "scroll":
                 nx, ny = float(args["x"]), float(args["y"])
@@ -384,7 +510,7 @@ class SkydiveToolDispatcher:
                 self.controller.scroll(nx, ny, dy=dy, dx=dx)
                 self._emit_ripple(nx, ny, label=f"scroll {direction}", color="cyan")
                 self._emit_log(f"scroll({direction} x{amount})")
-                return {"ok": True, "direction": direction, "amount": amount}
+                return self._attach_screen_diff({"ok": True, "direction": direction, "amount": amount}, before_thumb)
 
             if name == "type_text":
                 text = str(args.get("text", ""))
@@ -394,7 +520,7 @@ class SkydiveToolDispatcher:
                 ok, msg = self.controller.type_text(text, press_enter=enter)
                 preview = (text[:28] + "…") if len(text) > 28 else text
                 self._emit_log(f"type_text({preview!r}, enter={enter}) -> {msg}")
-                return {"ok": ok, "message": msg}
+                return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
             if name == "press_key":
                 key = str(args.get("key", ""))
@@ -402,7 +528,7 @@ class SkydiveToolDispatcher:
                     self.on_state_hint("acting")
                 ok, msg = self.controller.press_key(key)
                 self._emit_log(f"press_key({key!r})")
-                return {"ok": ok, "message": msg}
+                return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
             if name == "hotkey":
                 keys = [str(k) for k in args.get("keys", [])]
@@ -410,7 +536,7 @@ class SkydiveToolDispatcher:
                     self.on_state_hint("acting")
                 ok, msg = self.controller.hotkey(keys)
                 self._emit_log(f"hotkey({'+'.join(keys)}) -> {msg}")
-                return {"ok": ok, "message": msg}
+                return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
             if name == "open_app":
                 app = str(args.get("app_name", ""))
@@ -418,7 +544,7 @@ class SkydiveToolDispatcher:
                     self.on_state_hint("acting")
                 ok, msg = self.controller.open_app(app)
                 self._emit_log(f"open_app({app!r}) -> {msg}")
-                return {"ok": ok, "message": msg}
+                return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
             if name == "focus_window":
                 q = str(args.get("title_query", ""))
@@ -426,12 +552,19 @@ class SkydiveToolDispatcher:
                     self.on_state_hint("acting")
                 ok, msg = self.controller.focus_window(q)
                 self._emit_log(f"focus_window({q!r}) -> {msg}")
-                return {"ok": ok, "message": msg}
+                return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
             if name == "list_windows":
                 wins = [w["title"] for w in self.controller.list_windows()[:25]]
                 self._emit_log(f"list_windows() -> {len(wins)} open")
                 return {"ok": True, "windows": wins}
+
+            if name == "inspect_ui_elements":
+                flt = str(args.get("filter_text", ""))
+                res = self.controller.inspect_ui_elements(filter_text=flt)
+                cnt = res.get("count", len(res.get("elements", [])))
+                self._emit_log(f"inspect_ui_elements({flt!r}) -> {cnt} controls")
+                return res
 
             if name == "wait_seconds":
                 sec = max(0.1, min(5.0, float(args.get("seconds", 0.5))))
@@ -571,6 +704,7 @@ class SkydiveLiveWorker(QObject):
         self._stop_event: Optional[asyncio.Event] = None
         self._running: bool = False
         self._paused: bool = False
+        self._resume_handle: Optional[str] = None
 
         self._memory = None
         if EveMemoryManager is not None:
@@ -621,6 +755,7 @@ class SkydiveLiveWorker(QObject):
 
     def stop_session(self) -> None:
         self._running = False
+        self._resume_handle = None
         self.controller.request_abort()
         self.acting_changed_sig.emit(False)
         self.barge_in_sig.emit()
@@ -703,48 +838,53 @@ class SkydiveLiveWorker(QObject):
 
     async def _session_main(self, api_key: str) -> None:
         url = f"{GEMINI_LIVE_WS}?key={api_key}"
-        model_id = self.model if self.model.startswith("models/") else f"models/{self.model}"
+        reconnect_attempts = 0
 
-        setup_payload = {
-            "setup": {
-                "model": model_id,
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.voice_name}}
-                    },
-                },
-                "inputAudioTranscription": {},
-                "outputAudioTranscription": {},
-                "systemInstruction": {"parts": [{"text": build_system_instruction(self.dispatcher.mode)}]},
-                "tools": [{"functionDeclarations": build_tool_declarations()}],
-            }
-        }
+        while not self._stop_event.is_set():
+            setup_payload = build_setup_payload(
+                model=self.model,
+                voice_name=self.voice_name,
+                mode=self.dispatcher.mode,
+                resume_handle=self._resume_handle,
+            )
+            reconnect_requested = False
 
-        async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
-            await ws.send(json.dumps(setup_payload))
-            first_raw = await asyncio.wait_for(ws.recv(), timeout=15)
-            first_msg = json.loads(first_raw)
-            if "setupComplete" not in first_msg:
-                raise RuntimeError(f"Unexpected setup response: {first_msg}")
+            async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
+                await ws.send(json.dumps(setup_payload))
+                first_raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                first_msg = json.loads(first_raw)
+                if "setupComplete" not in first_msg:
+                    raise RuntimeError(f"Unexpected setup response: {first_msg}")
 
-            self.connected_sig.emit(True, f"Connected ({self.model})")
-            self.state_sig.emit("listening")
+                reconnect_attempts = 0
+                self.connected_sig.emit(True, f"Connected ({self.model})")
+                self.state_sig.emit("listening")
 
-            tasks = [
-                asyncio.create_task(self._video_sender(ws)),
-                asyncio.create_task(self._audio_sender(ws)),
-                asyncio.create_task(self._text_sender(ws)),
-                asyncio.create_task(self._receiver(ws)),
-                asyncio.create_task(self._stop_event.wait()),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, asyncio.CancelledError):
-                    raise exc
+                tasks = [
+                    asyncio.create_task(self._video_sender(ws)),
+                    asyncio.create_task(self._audio_sender(ws)),
+                    asyncio.create_task(self._text_sender(ws)),
+                    asyncio.create_task(self._receiver(ws)),
+                    asyncio.create_task(self._stop_event.wait()),
+                ]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                for t in done:
+                    exc = t.exception()
+                    if exc and not isinstance(exc, asyncio.CancelledError):
+                        if self._resume_handle and not self._stop_event.is_set() and reconnect_attempts < 3:
+                            reconnect_requested = True
+                        else:
+                            raise exc
+                if not self._stop_event.is_set() and self._resume_handle and reconnect_attempts < 3:
+                    reconnect_requested = True
+
+            if not reconnect_requested or self._stop_event.is_set():
+                break
+            reconnect_attempts += 1
+            self.transcript_sig.emit("system", f"Resuming live session (attempt {reconnect_attempts})...")
+            await asyncio.sleep(0.35)
 
     async def _send_fresh_frame(self, ws, force: bool = False, last_hash: Optional[List[str]] = None) -> None:
         if not self.vision_enabled:
@@ -819,6 +959,14 @@ class SkydiveLiveWorker(QObject):
                 break
             msg = json.loads(raw)
 
+            resumption = msg.get("sessionResumptionUpdate")
+            if isinstance(resumption, dict) and resumption.get("resumable") and resumption.get("newHandle"):
+                self._resume_handle = str(resumption["newHandle"])
+
+            if "goAway" in msg and self._resume_handle:
+                # Server signaled imminent disconnect; exit receiver to resume cleanly with handle
+                break
+
             tool_call = msg.get("toolCall")
             if tool_call:
                 function_responses = []
@@ -827,6 +975,8 @@ class SkydiveLiveWorker(QObject):
                     args = fn.get("args", {}) or {}
                     call_id = fn.get("id", "")
                     result = await asyncio.to_thread(self.dispatcher.execute, name, args)
+                    if isinstance(result, dict):
+                        result.setdefault("scheduling", "WHEN_IDLE")
                     function_responses.append({"id": call_id, "name": name, "response": result})
                 # Push updated desktop frame right after action execution
                 if self._frame_trigger:

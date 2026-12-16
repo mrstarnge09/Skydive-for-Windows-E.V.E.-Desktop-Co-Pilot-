@@ -14,9 +14,12 @@ A Windows 11 desktop AI co-pilot modeled after **Skydive on macOS**—combining 
   - Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so the AI sees your underlying apps unobstructed.
 
 - **Real-Time Multimodal Stream (`gemini-4-live`)**
-  - Streams continuous desktop frames (`mss` JPEG) and 16kHz mono PCM microphone audio over a bidirectional WebSocket (`BidiGenerateContent`).
+  - Streams continuous desktop frames (`mss` JPEG with `blake2b` frame deduplication) and 40ms 16kHz mono PCM mic audio over a bidirectional WebSocket (`BidiGenerateContent`) with `contextWindowCompression`, `sessionResumption`, and `NON_BLOCKING` function tools.
   - Streams 24kHz voice responses back via `PySide6.QtMultimedia` with instant **barge-in** interruption—no `pyaudio` dependency required.
-  - Triggers immediate post-action screen captures so the model sees UI updates right after every click or keystroke.
+  - Triggers immediate post-action screen captures and reports `screen_changed` pixel-diff feedback so the model knows immediately if an action missed or hit.
+
+- **Windows UI Automation + Visual Hybrid Targeting**
+  - Combines live vision coordinates with `.NET UIAutomationClient` (`inspect_ui_elements`, `click_element`) to resolve exact foreground control bounds and IDs without heavy COM dependencies.
 
 - **Three Operating Modes (`Auto` · `Act` · `Guide`)**
   - **`Auto`**: Automatically chooses between acting directly on your desktop or guiding you visually when you ask how/where to do something.
