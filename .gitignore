@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.db
+*.log
+*.jsonl
+skydive_config.json
+memory_export.json
+screen_capture.png

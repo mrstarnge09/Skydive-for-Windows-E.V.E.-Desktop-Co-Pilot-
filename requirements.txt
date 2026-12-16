@@ -1,0 +1,11 @@
+PySide6
+mss
+Pillow
+pygetwindow
+pynput
+pandas
+psutil
+pydantic
+websockets
+numpy
+requests

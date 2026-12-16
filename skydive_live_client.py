@@ -1,0 +1,889 @@
+# -*- coding: utf-8 -*-
+r"""
+Skydive for Windows — Real-Time Multimodal Live Client & Tool Dispatcher
+Streams live desktop video + duplex audio to Gemini Live (gemini-4-live) and executes
+Win32 desktop actions + transparent screen annotations in real time.
+FILE: skydive_live_client.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+import websockets
+from PySide6.QtCore import QObject, Signal
+
+from skydive_overlay import OverlayAnnotation, SkydiveOverlayWindow
+from skydive_win32 import SkydiveInputController, capture_monitor_jpeg
+
+try:
+    from eve_memory import EveMemoryManager
+except ImportError:
+    EveMemoryManager = None
+
+GEMINI_LIVE_WS = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+ACT_TOOLS = {
+    "click",
+    "move_cursor",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "open_app",
+    "focus_window",
+    "wait_seconds",
+}
+
+GUIDE_TOOLS = {
+    "highlight_box",
+    "circle_target",
+    "arrow_to",
+    "show_guide_banner",
+    "clear_annotations",
+    "list_windows",
+    "task_complete",
+}
+
+
+def build_tool_declarations() -> List[Dict[str, Any]]:
+    """Return Gemini Live functionDeclarations for desktop control + visual annotations."""
+    return [
+        {
+            "name": "click",
+            "description": "Move cursor smoothly and click on the desktop using 0..1000 normalized screen coordinates.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER", "description": "Horizontal coordinate 0..1000 (0=left, 1000=right)."},
+                    "y": {"type": "INTEGER", "description": "Vertical coordinate 0..1000 (0=top, 1000=bottom)."},
+                    "button": {"type": "STRING", "description": "Mouse button: 'left' or 'right'. Default 'left'."},
+                    "clicks": {"type": "INTEGER", "description": "1 for single click, 2 for double click. Default 1."},
+                    "reason": {"type": "STRING", "description": "Brief label of target UI element."},
+                },
+                "required": ["x", "y"],
+            },
+        },
+        {
+            "name": "move_cursor",
+            "description": "Move cursor to 0..1000 normalized screen coordinates without clicking (hover).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+        {
+            "name": "drag",
+            "description": "Press and drag mouse from (x1, y1) to (x2, y2) in 0..1000 normalized coordinates.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x1": {"type": "INTEGER"},
+                    "y1": {"type": "INTEGER"},
+                    "x2": {"type": "INTEGER"},
+                    "y2": {"type": "INTEGER"},
+                },
+                "required": ["x1", "y1", "x2", "y2"],
+            },
+        },
+        {
+            "name": "scroll",
+            "description": "Scroll mouse wheel at (x, y). direction is 'up', 'down', 'left', or 'right'.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "direction": {"type": "STRING", "description": "'up', 'down', 'left', or 'right'."},
+                    "amount": {"type": "INTEGER", "description": "Scroll notches (1..10). Default 3."},
+                },
+                "required": ["x", "y", "direction"],
+            },
+        },
+        {
+            "name": "type_text",
+            "description": "Type Unicode text into the currently focused input field.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {"type": "STRING", "description": "Exact text to type."},
+                    "press_enter": {"type": "BOOLEAN", "description": "Whether to press Enter afterwards."},
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "press_key",
+            "description": "Press a single keyboard key (e.g. 'enter', 'tab', 'esc', 'backspace', 'win', 'f5').",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "key": {"type": "STRING"},
+                },
+                "required": ["key"],
+            },
+        },
+        {
+            "name": "hotkey",
+            "description": "Press a keyboard shortcut combination, e.g. ['ctrl', 'c'] or ['alt', 'tab'].",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "keys": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["keys"],
+            },
+        },
+        {
+            "name": "open_app",
+            "description": "Focus an open Windows app or launch it (e.g. 'notepad', 'chrome', 'calculator', 'terminal', 'settings').",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "app_name": {"type": "STRING"},
+                },
+                "required": ["app_name"],
+            },
+        },
+        {
+            "name": "focus_window",
+            "description": "Bring a visible window whose title contains title_query to the foreground.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "title_query": {"type": "STRING"},
+                },
+                "required": ["title_query"],
+            },
+        },
+        {
+            "name": "list_windows",
+            "description": "Return titles of currently visible desktop windows.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "wait_seconds",
+            "description": "Pause briefly for UI/page load (0.2 to 5.0 seconds).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "seconds": {"type": "NUMBER"},
+                },
+                "required": ["seconds"],
+            },
+        },
+        {
+            "name": "highlight_box",
+            "description": "Draw a glowing visual highlight box on the user's screen over a UI region (0..1000 coords) without clicking.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER", "description": "Left edge 0..1000."},
+                    "y": {"type": "INTEGER", "description": "Top edge 0..1000."},
+                    "width": {"type": "INTEGER", "description": "Box width 0..1000."},
+                    "height": {"type": "INTEGER", "description": "Box height 0..1000."},
+                    "label": {"type": "STRING", "description": "Short guidance caption."},
+                    "step": {"type": "INTEGER", "description": "Optional step number badge (1, 2, 3...)."},
+                    "color": {"type": "STRING", "description": "'cyan', 'amber', 'emerald', 'rose', 'violet', 'blue'."},
+                },
+                "required": ["x", "y", "width", "height"],
+            },
+        },
+        {
+            "name": "circle_target",
+            "description": "Draw a pulsing circle around a button or icon at (x, y) in 0..1000 coordinates.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "radius": {"type": "INTEGER", "description": "Normalized radius (15..120). Default 35."},
+                    "label": {"type": "STRING"},
+                    "color": {"type": "STRING"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+        {
+            "name": "arrow_to",
+            "description": "Draw a glowing pointer arrow on screen pointing at (x, y) in 0..1000 coordinates.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "x": {"type": "INTEGER"},
+                    "y": {"type": "INTEGER"},
+                    "from_x": {"type": "INTEGER"},
+                    "from_y": {"type": "INTEGER"},
+                    "label": {"type": "STRING"},
+                    "color": {"type": "STRING"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+        {
+            "name": "show_guide_banner",
+            "description": "Display a short instruction banner at the bottom center of the screen.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {"type": "STRING"},
+                },
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "clear_annotations",
+            "description": "Remove all visual highlights, circles, arrows, and guide banners from the screen.",
+            "parameters": {"type": "OBJECT", "properties": {}},
+        },
+        {
+            "name": "task_complete",
+            "description": "Call when the requested desktop task or visual walkthrough is complete.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "summary": {"type": "STRING"},
+                },
+            },
+        },
+    ]
+
+
+def build_system_instruction(mode: str) -> str:
+    mode_rules = {
+        "Auto": (
+            "MODE: AUTO. Decide smoothly between acting and guiding: "
+            "If the user asks you to perform a task ('open...', 'click...', 'send...', 'type...', 'switch to...'), "
+            "act directly using desktop tools. If the user asks how or where to do something ('how do I...', 'show me...', 'where is...'), "
+            "use visual overlay tools (highlight_box, circle_target, arrow_to, show_guide_banner) to guide them without hijacking their mouse."
+        ),
+        "Act": (
+            "MODE: ACT. Execute the user's request directly on the Windows desktop using click, type_text, hotkey, scroll, and open_app. "
+            "After each action, inspect the updated screen stream before choosing the next action."
+        ),
+        "Guide": (
+            "MODE: GUIDE ONLY. NEVER click, type, or press keys on the user's computer. "
+            "Only use visual overlay tools (highlight_box, circle_target, arrow_to, show_guide_banner, clear_annotations) "
+            "and brief spoken/text instructions to show the user exactly what to click or type."
+        ),
+    }.get(mode, "")
+
+    return (
+        "You are Skydive for Windows (powered by E.V.E.), a real-time desktop co-pilot watching the user's live Windows screen "
+        "and listening to their voice or typed instructions.\n"
+        "RULES:\n"
+        "1. Be fast, direct, and concise. Speak naturally in short sentences—avoid long monologues.\n"
+        "2. All coordinates are normalized 0..1000 on the primary monitor: (0,0) is top-left, (1000,1000) is bottom-right.\n"
+        "3. Look carefully at the latest screen frame before clicking or annotating. Aim for the center of buttons/inputs.\n"
+        "4. If an action misses or a dialog appears, adjust immediately from the next screen frame.\n"
+        "5. Never perform destructive operations (deleting files, formatting disks, closing unsaved work with Alt+F4).\n"
+        "6. Call task_complete once the goal is achieved.\n"
+        f"{mode_rules}"
+    )
+
+
+class SkydiveToolDispatcher:
+    """Executes tool calls safely according to current mode ('Auto', 'Act', 'Guide')."""
+
+    def __init__(
+        self,
+        controller: SkydiveInputController,
+        overlay: Optional[SkydiveOverlayWindow] = None,
+        on_action_event: Optional[Callable[[str], None]] = None,
+        on_state_hint: Optional[Callable[[str], None]] = None,
+    ):
+        self.controller = controller
+        self.overlay = overlay
+        self.on_action_event = on_action_event
+        self.on_state_hint = on_state_hint
+        self.mode: str = "Auto"
+        self.paused: bool = False
+
+    def set_mode(self, mode: str) -> None:
+        if mode in ("Auto", "Act", "Guide"):
+            self.mode = mode
+
+    def _emit_log(self, msg: str) -> None:
+        if self.on_action_event:
+            self.on_action_event(msg)
+
+    def _emit_ripple(self, nx: float, ny: float, label: str = "", color: str = "emerald") -> None:
+        if self.overlay:
+            self.overlay.push_annotation(
+                OverlayAnnotation(kind="ripple", nx=nx, ny=ny, label=label, color_name=color, ttl=0.95)
+            )
+
+    def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.paused or self.controller.abort_event.is_set():
+            return {"ok": False, "error": "Execution paused or aborted by user."}
+
+        if self.mode == "Guide" and name in ACT_TOOLS:
+            return {
+                "ok": False,
+                "error": "Currently in Guide mode. Do not control mouse/keyboard; use highlight_box, circle_target, or arrow_to instead.",
+            }
+
+        try:
+            if name == "click":
+                nx, ny = float(args["x"]), float(args["y"])
+                btn = str(args.get("button", "left")).lower()
+                clicks = max(1, min(3, int(args.get("clicks", 1))))
+                reason = str(args.get("reason", "")).strip()
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                px, py = self.controller.click(nx, ny, button=btn, clicks=clicks)
+                self._emit_ripple(nx, ny, label=reason or f"{btn} click", color="emerald")
+                self._emit_log(f"click({int(nx)}, {int(ny)}, {btn}x{clicks}) {reason}".strip())
+                return {"ok": True, "screen_px": [px, py]}
+
+            if name == "move_cursor":
+                nx, ny = float(args["x"]), float(args["y"])
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                px, py = self.controller.move_cursor(nx, ny)
+                self._emit_ripple(nx, ny, label="hover", color="cyan")
+                self._emit_log(f"move_cursor({int(nx)}, {int(ny)})")
+                return {"ok": True, "screen_px": [px, py]}
+
+            if name == "drag":
+                x1, y1, x2, y2 = float(args["x1"]), float(args["y1"]), float(args["x2"]), float(args["y2"])
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                p1, p2 = self.controller.drag(x1, y1, x2, y2)
+                self._emit_ripple(x2, y2, label="drop", color="emerald")
+                self._emit_log(f"drag({int(x1)},{int(y1)} -> {int(x2)},{int(y2)})")
+                return {"ok": True, "from_px": list(p1), "to_px": list(p2)}
+
+            if name == "scroll":
+                nx, ny = float(args["x"]), float(args["y"])
+                direction = str(args.get("direction", "down")).lower()
+                amount = max(1, min(10, int(args.get("amount", 3))))
+                step = 120 * amount
+                dx, dy = 0, 0
+                if direction == "up":
+                    dy = step
+                elif direction == "down":
+                    dy = -step
+                elif direction == "right":
+                    dx = step
+                elif direction == "left":
+                    dx = -step
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                self.controller.scroll(nx, ny, dy=dy, dx=dx)
+                self._emit_ripple(nx, ny, label=f"scroll {direction}", color="cyan")
+                self._emit_log(f"scroll({direction} x{amount})")
+                return {"ok": True, "direction": direction, "amount": amount}
+
+            if name == "type_text":
+                text = str(args.get("text", ""))
+                enter = bool(args.get("press_enter", False))
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                ok, msg = self.controller.type_text(text, press_enter=enter)
+                preview = (text[:28] + "…") if len(text) > 28 else text
+                self._emit_log(f"type_text({preview!r}, enter={enter}) -> {msg}")
+                return {"ok": ok, "message": msg}
+
+            if name == "press_key":
+                key = str(args.get("key", ""))
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                ok, msg = self.controller.press_key(key)
+                self._emit_log(f"press_key({key!r})")
+                return {"ok": ok, "message": msg}
+
+            if name == "hotkey":
+                keys = [str(k) for k in args.get("keys", [])]
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                ok, msg = self.controller.hotkey(keys)
+                self._emit_log(f"hotkey({'+'.join(keys)}) -> {msg}")
+                return {"ok": ok, "message": msg}
+
+            if name == "open_app":
+                app = str(args.get("app_name", ""))
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                ok, msg = self.controller.open_app(app)
+                self._emit_log(f"open_app({app!r}) -> {msg}")
+                return {"ok": ok, "message": msg}
+
+            if name == "focus_window":
+                q = str(args.get("title_query", ""))
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                ok, msg = self.controller.focus_window(q)
+                self._emit_log(f"focus_window({q!r}) -> {msg}")
+                return {"ok": ok, "message": msg}
+
+            if name == "list_windows":
+                wins = [w["title"] for w in self.controller.list_windows()[:25]]
+                self._emit_log(f"list_windows() -> {len(wins)} open")
+                return {"ok": True, "windows": wins}
+
+            if name == "wait_seconds":
+                sec = max(0.1, min(5.0, float(args.get("seconds", 0.5))))
+                time.sleep(sec)
+                self._emit_log(f"wait({sec:.1f}s)")
+                return {"ok": True, "waited": sec}
+
+            if name == "highlight_box":
+                if self.on_state_hint:
+                    self.on_state_hint("guiding")
+                if self.overlay:
+                    self.overlay.push_annotation(
+                        OverlayAnnotation(
+                            kind="box",
+                            nx=float(args["x"]),
+                            ny=float(args["y"]),
+                            nw=float(args["width"]),
+                            nh=float(args["height"]),
+                            label=str(args.get("label", "")),
+                            step=int(args["step"]) if args.get("step") is not None else None,
+                            color_name=str(args.get("color", "cyan")),
+                            ttl=25.0,
+                        )
+                    )
+                self._emit_log(f"highlight_box({args.get('label', '')})")
+                return {"ok": True}
+
+            if name == "circle_target":
+                if self.on_state_hint:
+                    self.on_state_hint("guiding")
+                rad = float(args.get("radius", 35))
+                if self.overlay:
+                    self.overlay.push_annotation(
+                        OverlayAnnotation(
+                            kind="circle",
+                            nx=float(args["x"]),
+                            ny=float(args["y"]),
+                            nw=rad * 2.0,
+                            nh=rad * 2.0,
+                            label=str(args.get("label", "")),
+                            color_name=str(args.get("color", "amber")),
+                            ttl=25.0,
+                        )
+                    )
+                self._emit_log(f"circle_target({args.get('label', '')})")
+                return {"ok": True}
+
+            if name == "arrow_to":
+                if self.on_state_hint:
+                    self.on_state_hint("guiding")
+                if self.overlay:
+                    self.overlay.push_annotation(
+                        OverlayAnnotation(
+                            kind="arrow",
+                            nx=float(args["x"]),
+                            ny=float(args["y"]),
+                            from_nx=float(args["from_x"]) if args.get("from_x") is not None else None,
+                            from_ny=float(args["from_y"]) if args.get("from_y") is not None else None,
+                            label=str(args.get("label", "")),
+                            color_name=str(args.get("color", "cyan")),
+                            ttl=25.0,
+                        )
+                    )
+                self._emit_log(f"arrow_to({args.get('label', '')})")
+                return {"ok": True}
+
+            if name == "show_guide_banner":
+                if self.on_state_hint:
+                    self.on_state_hint("guiding")
+                txt = str(args.get("text", ""))
+                if self.overlay:
+                    self.overlay.set_banner(txt)
+                self._emit_log(f"banner: {txt}")
+                return {"ok": True}
+
+            if name == "clear_annotations":
+                if self.overlay:
+                    self.overlay.clear_all()
+                self._emit_log("clear_annotations()")
+                return {"ok": True}
+
+            if name == "task_complete":
+                summary = str(args.get("summary", "Done"))
+                if self.on_state_hint:
+                    self.on_state_hint("listening")
+                self._emit_log(f"complete: {summary}")
+                return {"ok": True, "summary": summary}
+
+            return {"ok": False, "error": f"Unknown tool: {name}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+class SkydiveLiveWorker(QObject):
+    """
+    Runs a live bidirectional WebSocket session in a background thread:
+    - Streams live desktop screenshots (~1.5 FPS + immediate post-action refresh)
+    - Streams live microphone PCM16 audio
+    - Receives live voice PCM24 audio, transcriptions, and tool calls
+    """
+
+    connected_sig = Signal(bool, str)
+    state_sig = Signal(str)  # idle | listening | thinking | acting | guiding | paused
+    transcript_sig = Signal(str, str)  # role ('user' | 'assistant' | 'system'), text
+    action_log_sig = Signal(str)
+    audio_out_sig = Signal(bytes)
+    barge_in_sig = Signal()
+    acting_changed_sig = Signal(bool)
+
+    def __init__(
+        self,
+        controller: SkydiveInputController,
+        overlay: Optional[SkydiveOverlayWindow] = None,
+        parent: Optional[QObject] = None,
+    ):
+        super().__init__(parent)
+        self.controller = controller
+        self.overlay = overlay
+        self.dispatcher = SkydiveToolDispatcher(
+            controller=controller,
+            overlay=overlay,
+            on_action_event=lambda m: self.action_log_sig.emit(m),
+            on_state_hint=self._on_tool_state_hint,
+        )
+
+        self.model: str = "gemini-4-live"
+        self.voice_name: str = "Kore"
+        self.fps: float = 1.5
+        self.vision_enabled: bool = True
+        self.monitor_index: int = 1
+
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._audio_q: Optional[asyncio.Queue] = None
+        self._text_q: Optional[asyncio.Queue] = None
+        self._frame_trigger: Optional[asyncio.Event] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._running: bool = False
+        self._paused: bool = False
+
+        self._memory = None
+        if EveMemoryManager is not None:
+            try:
+                self._memory = EveMemoryManager()
+            except Exception:
+                self._memory = None
+
+    def _on_tool_state_hint(self, state: str) -> None:
+        self.state_sig.emit(state)
+        self.acting_changed_sig.emit(state == "acting")
+
+    def set_mode(self, mode: str) -> None:
+        self.dispatcher.set_mode(mode)
+
+    def set_vision_enabled(self, enabled: bool) -> None:
+        self.vision_enabled = enabled
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_session(
+        self,
+        model: str = "gemini-4-live",
+        voice_name: str = "Kore",
+        fps: float = 1.5,
+        mode: str = "Auto",
+    ) -> None:
+        if self._running:
+            return
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            self.connected_sig.emit(False, "GEMINI_API_KEY is not set.")
+            self.transcript_sig.emit("system", "Set GEMINI_API_KEY in Windows environment variables first.")
+            return
+
+        self.model = model
+        self.voice_name = voice_name
+        self.fps = max(0.5, min(3.0, float(fps)))
+        self.dispatcher.set_mode(mode)
+        self.dispatcher.paused = False
+        self._paused = False
+        self.controller.clear_abort()
+        self._running = True
+
+        self._thread = threading.Thread(target=self._run_thread, args=(api_key,), daemon=True)
+        self._thread.start()
+
+    def stop_session(self) -> None:
+        self._running = False
+        self.controller.request_abort()
+        self.acting_changed_sig.emit(False)
+        self.barge_in_sig.emit()
+        if self._loop and self._stop_event:
+            self._loop.call_soon_threadsafe(self._stop_event.set)
+        self.state_sig.emit("idle")
+
+    def pause_or_interrupt(self, reason: str = "Stopped") -> None:
+        """Abort current autonomous execution immediately without tearing down session if connected."""
+        self.controller.request_abort()
+        self.dispatcher.paused = True
+        self._paused = True
+        self.acting_changed_sig.emit(False)
+        self.barge_in_sig.emit()
+        self.state_sig.emit("paused")
+        self.transcript_sig.emit("system", reason)
+
+    def resume_after_pause(self) -> None:
+        self.controller.clear_abort()
+        self.dispatcher.paused = False
+        self._paused = False
+        if self._running:
+            self.state_sig.emit("listening")
+
+    def push_audio_chunk(self, pcm_bytes: bytes) -> None:
+        if not self._running or self._paused or not self._loop or not self._audio_q:
+            return
+        self._loop.call_soon_threadsafe(self._enqueue_audio, pcm_bytes)
+
+    def _enqueue_audio(self, pcm_bytes: bytes) -> None:
+        if self._audio_q is None:
+            return
+        if self._audio_q.qsize() > 40:
+            try:
+                self._audio_q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._audio_q.put_nowait(pcm_bytes)
+
+    def send_text(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        self.resume_after_pause()
+        self.transcript_sig.emit("user", clean)
+        if self._memory:
+            try:
+                self._memory.remember("user", clean)
+            except Exception:
+                pass
+        if not self._running:
+            self.start_session(model=self.model, voice_name=self.voice_name, fps=self.fps, mode=self.dispatcher.mode)
+            # Wait briefly for loop init on worker thread
+            for _ in range(30):
+                if self._loop and self._text_q:
+                    break
+                time.sleep(0.05)
+        if self._loop and self._text_q:
+            self._loop.call_soon_threadsafe(self._text_q.put_nowait, clean)
+
+    def _run_thread(self, api_key: str) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._audio_q = asyncio.Queue()
+        self._text_q = asyncio.Queue()
+        self._frame_trigger = asyncio.Event()
+        self._stop_event = asyncio.Event()
+        try:
+            loop.run_until_complete(self._session_main(api_key))
+        except Exception as exc:
+            self.connected_sig.emit(False, f"Live session error: {exc}")
+            self.transcript_sig.emit("system", f"Session error: {exc}")
+        finally:
+            self._running = False
+            self.acting_changed_sig.emit(False)
+            self.state_sig.emit("idle")
+            loop.close()
+            self._loop = None
+
+    async def _session_main(self, api_key: str) -> None:
+        url = f"{GEMINI_LIVE_WS}?key={api_key}"
+        model_id = self.model if self.model.startswith("models/") else f"models/{self.model}"
+
+        setup_payload = {
+            "setup": {
+                "model": model_id,
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.voice_name}}
+                    },
+                },
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
+                "systemInstruction": {"parts": [{"text": build_system_instruction(self.dispatcher.mode)}]},
+                "tools": [{"functionDeclarations": build_tool_declarations()}],
+            }
+        }
+
+        async with websockets.connect(url, max_size=8 * 1024 * 1024) as ws:
+            await ws.send(json.dumps(setup_payload))
+            first_raw = await asyncio.wait_for(ws.recv(), timeout=15)
+            first_msg = json.loads(first_raw)
+            if "setupComplete" not in first_msg:
+                raise RuntimeError(f"Unexpected setup response: {first_msg}")
+
+            self.connected_sig.emit(True, f"Connected ({self.model})")
+            self.state_sig.emit("listening")
+
+            tasks = [
+                asyncio.create_task(self._video_sender(ws)),
+                asyncio.create_task(self._audio_sender(ws)),
+                asyncio.create_task(self._text_sender(ws)),
+                asyncio.create_task(self._receiver(ws)),
+                asyncio.create_task(self._stop_event.wait()),
+            ]
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            for t in done:
+                exc = t.exception()
+                if exc and not isinstance(exc, asyncio.CancelledError):
+                    raise exc
+
+    async def _send_fresh_frame(self, ws, force: bool = False, last_hash: Optional[List[str]] = None) -> None:
+        if not self.vision_enabled:
+            return
+        jpg, _rect = await asyncio.to_thread(capture_monitor_jpeg, self.monitor_index, 1280, 70)
+        digest = hashlib.blake2b(jpg, digest_size=8).hexdigest()
+        if not force and last_hash is not None and last_hash[0] == digest:
+            return
+        if last_hash is not None:
+            last_hash[0] = digest
+        b64 = base64.b64encode(jpg).decode("ascii")
+        await ws.send(json.dumps({"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": b64}}}))
+
+    async def _video_sender(self, ws) -> None:
+        last_hash = [""]
+        last_keepalive = 0.0
+        interval = 1.0 / max(0.5, self.fps)
+        # Push initial screen immediately
+        await self._send_fresh_frame(ws, force=True, last_hash=last_hash)
+        last_keepalive = time.monotonic()
+
+        while not self._stop_event.is_set():
+            triggered = False
+            try:
+                await asyncio.wait_for(self._frame_trigger.wait(), timeout=interval)
+                self._frame_trigger.clear()
+                triggered = True
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                break
+            now = time.monotonic()
+            force = triggered or ((now - last_keepalive) >= 3.0)
+            await self._send_fresh_frame(ws, force=force, last_hash=last_hash)
+            if force:
+                last_keepalive = now
+
+    async def _audio_sender(self, ws) -> None:
+        while not self._stop_event.is_set():
+            chunk = await self._audio_q.get()
+            if self._paused or self._stop_event.is_set():
+                continue
+            b64 = base64.b64encode(chunk).decode("ascii")
+            await ws.send(
+                json.dumps({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": b64}}})
+            )
+
+    async def _text_sender(self, ws) -> None:
+        while not self._stop_event.is_set():
+            prompt = await self._text_q.get()
+            if self._stop_event.is_set():
+                break
+            self.state_sig.emit("thinking")
+            await self._send_fresh_frame(ws, force=True)
+            await ws.send(
+                json.dumps(
+                    {
+                        "clientContent": {
+                            "turns": [{"role": "user", "parts": [{"text": prompt}]}],
+                            "turnComplete": True,
+                        }
+                    }
+                )
+            )
+
+    async def _receiver(self, ws) -> None:
+        in_buf: List[str] = []
+        out_buf: List[str] = []
+
+        async for raw in ws:
+            if self._stop_event.is_set():
+                break
+            msg = json.loads(raw)
+
+            tool_call = msg.get("toolCall")
+            if tool_call:
+                function_responses = []
+                for fn in tool_call.get("functionCalls", []):
+                    name = fn.get("name", "")
+                    args = fn.get("args", {}) or {}
+                    call_id = fn.get("id", "")
+                    result = await asyncio.to_thread(self.dispatcher.execute, name, args)
+                    function_responses.append({"id": call_id, "name": name, "response": result})
+                # Push updated desktop frame right after action execution
+                if self._frame_trigger:
+                    self._frame_trigger.set()
+                await self._send_fresh_frame(ws, force=True)
+                await ws.send(json.dumps({"toolResponse": {"functionResponses": function_responses}}))
+                continue
+
+            sc = msg.get("serverContent")
+            if not sc:
+                continue
+
+            if sc.get("interrupted"):
+                self.barge_in_sig.emit()
+                self.acting_changed_sig.emit(False)
+                out_buf.clear()
+                self.state_sig.emit("listening")
+                continue
+
+            in_t = sc.get("inputTranscription")
+            if in_t and in_t.get("text"):
+                in_buf.append(in_t["text"])
+
+            out_t = sc.get("outputTranscription")
+            if out_t and out_t.get("text"):
+                out_buf.append(out_t["text"])
+
+            model_turn = sc.get("modelTurn")
+            if model_turn:
+                for part in model_turn.get("parts", []):
+                    inline = part.get("inlineData")
+                    if inline and str(inline.get("mimeType", "")).startswith("audio/"):
+                        pcm = base64.b64decode(inline["data"])
+                        self.audio_out_sig.emit(pcm)
+                    if part.get("text"):
+                        out_buf.append(part["text"])
+
+            if sc.get("turnComplete"):
+                if in_buf:
+                    u_txt = "".join(in_buf).strip()
+                    in_buf.clear()
+                    if u_txt:
+                        self.transcript_sig.emit("user", u_txt)
+                if out_buf:
+                    a_txt = "".join(out_buf).strip()
+                    out_buf.clear()
+                    if a_txt:
+                        self.transcript_sig.emit("assistant", a_txt)
+                        if self._memory:
+                            try:
+                                self._memory.remember("assistant", a_txt)
+                            except Exception:
+                                pass
+                self.acting_changed_sig.emit(False)
+                if not self._paused:
+                    self.state_sig.emit("listening")
