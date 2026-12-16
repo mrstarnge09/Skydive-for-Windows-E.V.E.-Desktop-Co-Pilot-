@@ -29,6 +29,7 @@ from skydive.overlay import OverlayAnnotation, SkydiveOverlayWindow  # noqa: E40
 from skydive.pill import SkydivePillWindow, SkydiveSettingsDialog, load_skydive_config  # noqa: E402
 from skydive.plugins import PluginRegistry  # noqa: E402
 from skydive.win32 import (  # noqa: E402
+    HumanOverrideMonitor,
     MonitorRect,
     SkydiveInputController,
     capture_monitor_jpeg,
@@ -104,6 +105,8 @@ def test_tool_declarations_and_prompts():
         "type_text",
         "hotkey",
         "scroll",
+        "open_app",
+        "open_url",
         "highlight_box",
         "circle_target",
         "arrow_to",
@@ -128,6 +131,7 @@ def test_tool_declarations_and_prompts():
     for m in ("Auto", "Act", "Guide"):
         instr = build_system_instruction(m)
         assert m.upper() in instr.upper()
+        assert "open_url" in instr
     print(f"✅ [Test] Tool declarations ({len(decls)} NON_BLOCKING tools) & setup payload passed.")
 
 
@@ -247,10 +251,24 @@ def test_mail_parser_and_plugins():
     friendly_err = format_imap_error(Exception(b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)"), "imap.gmail.com")
     assert "App Password" in friendly_err and "myaccount.google.com/apppasswords" in friendly_err
 
+    # Failed IMAP auth must propagate ok=False (never ok=True) from mail.check_mail & mail.search_mail
+    fake_watcher = MagicMock()
+    fake_watcher.email_addr = "you@gmail.com"
+    fake_watcher.host = "imap.gmail.com"
+    fake_watcher.last_check_ok = False
+    fake_watcher.last_error = friendly_err
+    fake_watcher.get_recent_unread.return_value = []
+    fake_watcher.search_messages.return_value = []
+
     ctrl = MagicMock(spec=SkydiveInputController)
     ctrl.abort_event = MagicMock()
     ctrl.abort_event.is_set.return_value = False
-    reg = PluginRegistry(controller=ctrl)
+    reg = PluginRegistry(controller=ctrl, mail_watcher=fake_watcher)
+    res_check = reg.execute_action("mail", "check_mail", {"limit": 5})
+    assert res_check["ok"] is False and "App Password" in res_check["error"]
+    res_search = reg.execute_action("mail", "search_mail", {"query": "job", "limit": 5})
+    assert res_search["ok"] is False and "mail.google.com" in res_search["webmail_url"]
+
     summary_list = reg.list_summary()
     pids = {p["plugin_id"] for p in summary_list}
     for expected in ("mail", "browser", "devtools", "windows_system", "office_notes", "comms_media"):
@@ -265,10 +283,37 @@ def test_mail_parser_and_plugins():
     assert blocked["ok"] is False and "Guide mode" in blocked["error"]
 
     disp = SkydiveToolDispatcher(controller=ctrl, plugins=reg)
+    res_disp_mail = disp.execute("check_mail", {"query": "job", "limit": 3})
+    assert res_disp_mail["ok"] is False and "webmail_url" in res_disp_mail
     disp.set_mode("Guide")
     g_res = disp.execute("start_app_guide", {"app_or_topic": "vscode"})
     assert g_res["ok"] is True and len(g_res["steps"]) >= 3
+    blocked_url = disp.execute("open_url", {"url": "https://mail.google.com"})
+    assert blocked_url["ok"] is False and "Guide mode" in blocked_url["error"]
     print(f"✅ [Test] Mail parser & multi-app PluginRegistry ({len(pids)} plugins, {len(reg.list_all_guides())} guides) passed.")
+
+
+def test_override_debounce_and_pause():
+    ctrl = SkydiveInputController()
+    ctrl.last_synthetic_pos = (100, 100)
+    ctrl.last_synthetic_ts = 0.0
+    overrides = []
+    mon = HumanOverrideMonitor(
+        controller=ctrl,
+        on_emergency_stop=lambda: None,
+        on_user_override=lambda reason: overrides.append(reason),
+    )
+    mon.autonomous_acting = True
+    mon._on_mouse_move(250, 250)
+    mon._on_mouse_move(300, 300)
+    assert len(overrides) == 1
+    assert ctrl.abort_event.is_set() is True
+
+    disp = SkydiveToolDispatcher(controller=ctrl)
+    disp.paused = True
+    res = disp.execute("open_app", {"app_name": "chrome"})
+    assert res["ok"] is False
+    print("✅ [Test] Human override single-fire debounce & pause block passed.")
 
 
 def run_all():
@@ -281,6 +326,7 @@ def run_all():
     test_tool_declarations_and_prompts()
     test_screen_diff_and_uia_elements()
     test_mail_parser_and_plugins()
+    test_override_debounce_and_pause()
     test_memory_roundtrip()
     test_screen_capture()
     test_qt_ui_components()

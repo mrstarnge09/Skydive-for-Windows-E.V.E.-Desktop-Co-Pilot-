@@ -15,7 +15,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .paths import DATA_DIR, REPO_ROOT
 
@@ -243,6 +243,16 @@ class PluginRegistry:
                 }
             limit = max(1, min(10, int(params.get("limit", 5))))
             msgs = self.mail_watcher.get_recent_unread(limit=limit)
+            if not self.mail_watcher.last_check_ok:
+                return {
+                    "ok": False,
+                    "error": self.mail_watcher.last_error or "IMAP mail login failed.",
+                    "hint": (
+                        "Tell the user IMAP authentication failed (Gmail needs 2-Step Verification and a "
+                        "16-char Google App Password in Settings -> Mail Alerts). If they want to view emails "
+                        "right now in Chrome, use open_url or plugin mail.open_webmail."
+                    ),
+                }
             return {
                 "ok": True,
                 "count": len(msgs),
@@ -259,6 +269,52 @@ class PluginRegistry:
                 ],
             }
 
+        def search_mail(params: Dict[str, Any]) -> Dict[str, Any]:
+            if not self.mail_watcher:
+                return {"ok": False, "error": "Mail watcher is not initialized."}
+            if not self.mail_watcher.email_addr or not self.mail_watcher.host:
+                return {
+                    "ok": False,
+                    "error": "Mail notifications are not configured yet.",
+                    "webmail_url": f"https://mail.google.com/mail/u/0/#search/{quote(str(params.get('query', '')).strip())}",
+                }
+            query = str(params.get("query", "")).strip()
+            limit = max(1, min(10, int(params.get("limit", 5))))
+            msgs = self.mail_watcher.search_messages(query=query, limit=limit)
+            if not self.mail_watcher.last_check_ok:
+                return {
+                    "ok": False,
+                    "error": self.mail_watcher.last_error or "IMAP mail search failed.",
+                    "webmail_url": f"https://mail.google.com/mail/u/0/#search/{quote(query)}" if query else "https://mail.google.com/mail/u/0/#inbox",
+                    "hint": "IMAP login failed. Offer to fix Settings -> Mail Alerts with an App Password or use open_url on webmail_url.",
+                }
+            return {
+                "ok": True,
+                "query": query,
+                "count": len(msgs),
+                "messages": [
+                    {
+                        "uid": m.uid,
+                        "from": m.sender,
+                        "email": m.sender_email,
+                        "subject": m.subject,
+                        "date": m.date,
+                        "snippet": m.snippet,
+                    }
+                    for m in msgs
+                ],
+            }
+
+        def open_webmail(params: Dict[str, Any]) -> Dict[str, Any]:
+            provider = str(params.get("provider", "gmail")).strip().lower()
+            query = str(params.get("query", "")).strip()
+            if "outlook" in provider or "live" in provider:
+                url = f"https://outlook.live.com/mail/0/?search={quote(query)}" if query else "https://outlook.live.com/mail/0/"
+            else:
+                url = f"https://mail.google.com/mail/u/0/#search/{quote(query)}" if query else "https://mail.google.com/mail/u/0/#inbox"
+            webbrowser.open(url)
+            return {"ok": True, "opened_url": url}
+
         def mail_status(_params: Dict[str, Any]) -> Dict[str, Any]:
             if not self.mail_watcher:
                 return {"ok": False, "configured": False}
@@ -272,6 +328,8 @@ class PluginRegistry:
             }
 
         p.add_action("check_mail", "Fetch recent unread emails from configured IMAP inbox.", check_mail, read_only=True)
+        p.add_action("search_mail", "Search configured IMAP mailbox by keyword (query, limit).", search_mail, read_only=True)
+        p.add_action("open_webmail", "Open Gmail or Outlook Web directly in the default browser (optional query).", open_webmail, read_only=False)
         p.add_action("mail_status", "Return current mail watcher configuration status.", mail_status, read_only=True)
         p.add_guide(
             AppGuidePlaybook(

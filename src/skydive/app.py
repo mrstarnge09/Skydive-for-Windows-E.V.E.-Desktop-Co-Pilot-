@@ -342,7 +342,6 @@ class SkydiveAppController(QObject):
         if not self.config.get("mail_enabled") or not self.config.get("mail_email"):
             self._open_settings(initial_tab=1)
             return
-        self.mail_watcher.trigger_check_now()
         msgs = self.mail_watcher.get_recent_unread(limit=5)
         self.pill.set_drawer_open(True)
         if not self.mail_watcher.last_check_ok:

@@ -45,6 +45,7 @@ ACT_TOOLS = {
     "press_key",
     "hotkey",
     "open_app",
+    "open_url",
     "focus_window",
     "wait_seconds",
 }
@@ -177,6 +178,17 @@ def build_tool_declarations() -> List[Dict[str, Any]]:
                     "app_name": {"type": "STRING"},
                 },
                 "required": ["app_name"],
+            },
+        },
+        {
+            "name": "open_url",
+            "description": "Open an http/https URL (e.g. 'https://mail.google.com/mail/u/0/#search/job') directly in the default browser.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "url": {"type": "STRING", "description": "Valid http:// or https:// URL to open."},
+                },
+                "required": ["url"],
             },
         },
         {
@@ -336,11 +348,12 @@ def build_tool_declarations() -> List[Dict[str, Any]]:
         },
         {
             "name": "check_mail",
-            "description": "Check recent unread emails via the configured IMAP mail notifier and return sender/subject summaries.",
+            "description": "Check recent unread emails or search mailbox via the configured IMAP mail notifier (optional keyword query).",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "limit": {"type": "INTEGER", "description": "Max unread emails to return (1..10). Default 5."},
+                    "limit": {"type": "INTEGER", "description": "Max emails to return (1..10). Default 5."},
+                    "query": {"type": "STRING", "description": "Optional keyword search query (e.g. 'job', 'TCS')."},
                 },
             },
         },
@@ -416,10 +429,11 @@ def build_system_instruction(mode: str) -> str:
         "1. Be fast, direct, and concise. Speak naturally in short sentences—avoid long monologues.\n"
         "2. All coordinates are normalized 0..1000 on the primary monitor: (0,0) is top-left, (1000,1000) is bottom-right.\n"
         "3. Look carefully at the latest screen frame before clicking or annotating. Call inspect_ui_elements when you want exact Windows control bounds/IDs (and click_element to click by ID).\n"
-        "4. Use list_plugins, start_app_guide, and run_plugin_action for multi-app workflows (VS Code, browsers, Excel, Settings, Mail, Spotify, Teams, etc.) instead of guessing shortcuts.\n"
-        "5. Check tool results: if screen_changed is false, inspect the updated screen or call inspect_ui_elements before repeating an action.\n"
+        "4. Use list_plugins, start_app_guide, open_url, check_mail (with optional query), and run_plugin_action for multi-app workflows (Chrome/Gmail, VS Code, Excel, Settings, Spotify, Teams, etc.) instead of calling open_app('chrome') repeatedly.\n"
+        "5. Inspect every tool result strictly: if ok is false or screen_changed is false, do NOT pretend it succeeded. Report the exact error once (e.g. Gmail IMAP needs a 16-char App Password) or use an explicit fallback such as open_url('https://mail.google.com/mail/u/0/#search/job').\n"
         "6. Never perform destructive operations (deleting files, formatting disks, closing unsaved work with Alt+F4).\n"
-        "7. Call task_complete once the goal is achieved.\n"
+        "7. Never claim you clicked, opened a tab/URL/app, or viewed/navigated an email unless the tool returned ok=true and you visibly see it on the latest screen frame.\n"
+        "8. Call task_complete once the goal is achieved.\n"
         f"{mode_rules}"
     )
 
@@ -598,6 +612,14 @@ class SkydiveToolDispatcher:
                 self._emit_log(f"open_app({app!r}) -> {msg}")
                 return self._attach_screen_diff({"ok": ok, "message": msg}, before_thumb)
 
+            if name == "open_url":
+                url = str(args.get("url", "")).strip()
+                if self.on_state_hint:
+                    self.on_state_hint("acting")
+                res = self.plugins.execute_action("browser", "open_url", {"url": url}, guide_only=False)
+                self._emit_log(f"open_url({url!r}) -> ok={res.get('ok')}")
+                return res
+
             if name == "focus_window":
                 q = str(args.get("title_query", ""))
                 if self.on_state_hint:
@@ -753,8 +775,15 @@ class SkydiveToolDispatcher:
 
             if name == "check_mail":
                 limit = int(args.get("limit", 5))
-                res = self.plugins.execute_action("mail", "check_mail", {"limit": limit}, guide_only=False)
-                self._emit_log(f"check_mail() -> ok={res.get('ok')}")
+                query = str(args.get("query", "")).strip()
+                if query:
+                    res = self.plugins.execute_action(
+                        "mail", "search_mail", {"query": query, "limit": limit}, guide_only=False
+                    )
+                    self._emit_log(f"check_mail(query={query!r}) -> ok={res.get('ok')}")
+                else:
+                    res = self.plugins.execute_action("mail", "check_mail", {"limit": limit}, guide_only=False)
+                    self._emit_log(f"check_mail() -> ok={res.get('ok')}")
                 return res
 
             if name == "task_complete":
@@ -886,6 +915,18 @@ class SkydiveLiveWorker(QObject):
         self.barge_in_sig.emit()
         self.state_sig.emit("paused")
         self.transcript_sig.emit("system", reason)
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._clear_pending_queues)
+
+    def _clear_pending_queues(self) -> None:
+        for q in (self._audio_q, self._text_q):
+            if q is None:
+                continue
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
 
     def resume_after_pause(self) -> None:
         self.controller.clear_abort()
@@ -893,6 +934,8 @@ class SkydiveLiveWorker(QObject):
         self._paused = False
         if self._running:
             self.state_sig.emit("listening")
+            if self._loop and self._frame_trigger:
+                self._loop.call_soon_threadsafe(self._frame_trigger.set)
 
     def push_audio_chunk(self, pcm_bytes: bytes) -> None:
         if not self._running or self._paused or not self._loop or not self._audio_q:
@@ -1030,6 +1073,8 @@ class SkydiveLiveWorker(QObject):
                 pass
             if self._stop_event.is_set():
                 break
+            if self._paused:
+                continue
             now = time.monotonic()
             force = triggered or ((now - last_keepalive) >= 3.0)
             await self._send_fresh_frame(ws, force=force, last_hash=last_hash)
@@ -1088,19 +1133,35 @@ class SkydiveLiveWorker(QObject):
                     name = fn.get("name", "")
                     args = fn.get("args", {}) or {}
                     call_id = fn.get("id", "")
-                    result = await asyncio.to_thread(self.dispatcher.execute, name, args)
+                    if self._paused:
+                        result = {
+                            "ok": False,
+                            "paused": True,
+                            "error": "PAUSED BY USER. Stop immediately and do not speak or call any tools until the user resumes.",
+                        }
+                    else:
+                        result = await asyncio.to_thread(self.dispatcher.execute, name, args)
                     if isinstance(result, dict):
                         result.setdefault("scheduling", "WHEN_IDLE")
                     function_responses.append({"id": call_id, "name": name, "response": result})
-                # Push updated desktop frame right after action execution
-                if self._frame_trigger:
-                    self._frame_trigger.set()
-                await self._send_fresh_frame(ws, force=True)
+                if self._paused:
+                    out_buf.clear()
+                    in_buf.clear()
+                else:
+                    # Push updated desktop frame right after action execution
+                    if self._frame_trigger:
+                        self._frame_trigger.set()
+                    await self._send_fresh_frame(ws, force=True)
                 await ws.send(json.dumps({"toolResponse": {"functionResponses": function_responses}}))
                 continue
 
             sc = msg.get("serverContent")
             if not sc:
+                continue
+
+            if self._paused:
+                out_buf.clear()
+                in_buf.clear()
                 continue
 
             if sc.get("interrupted"):

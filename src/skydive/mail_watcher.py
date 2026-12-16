@@ -201,8 +201,9 @@ def format_imap_error(exc: Exception, host: str = "") -> str:
         if "gmail" in host.lower():
             return (
                 "Gmail login rejected: regular passwords do not work over IMAP. "
-                "Enable 2-Step Verification and use a 16-character Google App Password "
-                "(myaccount.google.com/apppasswords)."
+                "Turn on 2-Step Verification (myaccount.google.com/signinoptions/twosv) first, then create a "
+                "16-char App Password (myaccount.google.com/apppasswords). If a Work/Edu account blocks App "
+                "Passwords, uncheck Mail Alerts and ask Skydive to open/search Gmail in Chrome."
             )
         return (
             "Mail login rejected (Invalid credentials). Check your email/username and "
@@ -284,6 +285,57 @@ class ImapMailClient:
             except Exception:
                 pass
 
+    def search_messages(self, query: str, limit: int = 5) -> List[MailSummary]:
+        """Search mailbox messages matching `query` by subject/sender/body (most recent first)."""
+        clean_q = " ".join(query.strip().split())
+        if not clean_q:
+            _, _, msgs = self.fetch_unseen(after_uid=0, limit=limit)
+            return list(reversed(msgs))
+
+        imap = self._connect()
+        try:
+            uids: List[int] = []
+            safe_ascii = "".join(ch for ch in clean_q if 32 <= ord(ch) < 127).replace('"', "").replace("\\", "")
+            if safe_ascii:
+                try:
+                    quoted = f'"{safe_ascii}"'
+                    typ, data = imap.uid("search", None, "OR", "SUBJECT", quoted, "TEXT", quoted)
+                    if typ == "OK" and data and data[0]:
+                        uids = [int(x) for x in data[0].split() if x.isdigit()]
+                except Exception:
+                    uids = []
+
+            if not uids:
+                typ, data = imap.uid("search", None, "ALL")
+                if typ == "OK" and data and data[0]:
+                    all_uids = [int(x) for x in data[0].split() if x.isdigit()]
+                    uids = sorted(all_uids)[-max(20, limit * 4):]
+                else:
+                    return []
+
+            selected = sorted(uids)[-max(limit * 3, 12):]
+            q_low = clean_q.lower()
+            matches: List[MailSummary] = []
+            for uid in reversed(selected):
+                ftyp, msg_data = imap.uid("fetch", str(uid), "(BODY.PEEK[])")
+                if ftyp != "OK" or not msg_data:
+                    continue
+                for part in msg_data:
+                    if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], bytes):
+                        summary = parse_email_message(uid, part[1])
+                        hay = f"{summary.sender} {summary.sender_email} {summary.subject} {summary.snippet}".lower()
+                        if all(tok in hay for tok in q_low.split()):
+                            matches.append(summary)
+                        break
+                if len(matches) >= limit:
+                    break
+            return matches
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+
 
 class SkydiveMailWatcher(QObject):
     """
@@ -315,6 +367,10 @@ class SkydiveMailWatcher(QObject):
         self._last_uid: int = self._load_last_uid()
         self._last_error: str = ""
         self.last_check_ok: bool = True
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def _load_last_uid(self) -> int:
         try:
@@ -394,24 +450,46 @@ class SkydiveMailWatcher(QObject):
     def get_recent_unread(self, limit: int = 5) -> List[MailSummary]:
         """Synchronously fetch latest unread emails if configured, falling back to cache."""
         pw = load_mail_password()
-        if self.host and self.email_addr and pw:
-            try:
-                client = ImapMailClient(self.host, self.port, self.email_addr, pw, self.folder)
-                total, _high, msgs = client.fetch_unseen(after_uid=0, limit=limit)
-                with self._lock:
-                    self._recent_cache = msgs
-                self.last_check_ok = True
-                self._last_error = ""
-                self.unread_count_sig.emit(total)
-                return list(reversed(msgs))
-            except Exception as exc:
-                self.last_check_ok = False
-                friendly = format_imap_error(exc, self.host)
-                self._last_error = friendly
-                self.status_sig.emit(False, f"Mail check failed: {friendly}")
-                return []
-        with self._lock:
-            return list(reversed(self._recent_cache[:limit]))
+        if not self.host or not self.email_addr or not pw:
+            if self.enabled or self.email_addr:
+                msg = "No App Password saved. Enter a 16-char App Password in Settings -> Mail Alerts."
+                self._emit_error_once(msg)
+            return []
+        try:
+            client = ImapMailClient(self.host, self.port, self.email_addr, pw, self.folder)
+            total, _high, msgs = client.fetch_unseen(after_uid=0, limit=limit)
+            with self._lock:
+                self._recent_cache = msgs
+            self.last_check_ok = True
+            self._last_error = ""
+            self.unread_count_sig.emit(total)
+            return list(reversed(msgs))
+        except Exception as exc:
+            self.last_check_ok = False
+            friendly = format_imap_error(exc, self.host)
+            self._last_error = friendly
+            self.status_sig.emit(False, f"Mail check failed: {friendly}")
+            return []
+
+    def search_messages(self, query: str, limit: int = 5) -> List[MailSummary]:
+        """Search configured IMAP mailbox synchronously by keyword."""
+        pw = load_mail_password()
+        if not self.host or not self.email_addr or not pw:
+            msg = "Mail password missing. Enter a 16-char App Password in Settings -> Mail Alerts."
+            self._emit_error_once(msg)
+            return []
+        try:
+            client = ImapMailClient(self.host, self.port, self.email_addr, pw, self.folder)
+            msgs = client.search_messages(query=query, limit=limit)
+            self.last_check_ok = True
+            self._last_error = ""
+            return msgs
+        except Exception as exc:
+            self.last_check_ok = False
+            friendly = format_imap_error(exc, self.host)
+            self._last_error = friendly
+            self.status_sig.emit(False, f"Mail search failed: {friendly}")
+            return []
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set() and self.enabled:

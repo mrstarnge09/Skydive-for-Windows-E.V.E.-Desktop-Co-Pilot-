@@ -246,7 +246,11 @@ class SkydiveSettingsDialog(QDialog):
         self.mail_pass_edit.setPlaceholderText("16-char App Password (not your regular login password)")
         mform.addRow("App Password:", self.mail_pass_edit)
 
-        pw_hint = QLabel("Gmail needs 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords).")
+        pw_hint = QLabel(
+            "Gmail needs 2-Step Verification ON first (myaccount.google.com/signinoptions/twosv), "
+            "then create a 16-char App Password (myaccount.google.com/apppasswords). "
+            "Workspace/school accounts that block App Passwords can still open Gmail in Chrome via Skydive."
+        )
         pw_hint.setWordWrap(True)
         pw_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
         mform.addRow("", pw_hint)

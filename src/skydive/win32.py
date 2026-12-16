@@ -571,6 +571,8 @@ class SkydiveInputController:
             try:
                 self._smooth_move_to(px, py)
             finally:
+                if os.name == "nt" and not self.abort_event.is_set():
+                    self.last_synthetic_pos = self.get_cursor_pos()
                 self.last_synthetic_ts = time.monotonic()
                 self.synthetic_active = False
         return px, py
@@ -596,6 +598,8 @@ class SkydiveInputController:
                     if c + 1 < clicks:
                         time.sleep(0.07)
             finally:
+                if os.name == "nt" and not self.abort_event.is_set():
+                    self.last_synthetic_pos = self.get_cursor_pos()
                 self.last_synthetic_ts = time.monotonic()
                 self.synthetic_active = False
         logger.info("click(%s, clicks=%d) at norm=(%s,%s) -> px=(%d,%d)", button, clicks, nx, ny, px, py)
@@ -618,6 +622,8 @@ class SkydiveInputController:
                 self.last_synthetic_ts = time.monotonic()
                 self._send_mouse(0, 0, MOUSEEVENTF_LEFTUP)
             finally:
+                if os.name == "nt" and not self.abort_event.is_set():
+                    self.last_synthetic_pos = self.get_cursor_pos()
                 self.last_synthetic_ts = time.monotonic()
                 self.synthetic_active = False
         logger.info("drag %s -> %s", p1, p2)
@@ -639,6 +645,8 @@ class SkydiveInputController:
                     self.last_synthetic_ts = time.monotonic()
                     self._send_mouse(0, 0, MOUSEEVENTF_HWHEEL, mouse_data=int(dx) & 0xFFFFFFFF)
             finally:
+                if os.name == "nt" and not self.abort_event.is_set():
+                    self.last_synthetic_pos = self.get_cursor_pos()
                 self.last_synthetic_ts = time.monotonic()
                 self.synthetic_active = False
         logger.info("scroll at (%d,%d) dx=%d dy=%d", px, py, dx, dy)
@@ -799,8 +807,12 @@ class SkydiveInputController:
         return self._ui_cache.get(int(element_id))
 
     def focus_window(self, title_query: str) -> Tuple[bool, str]:
+        if self.abort_event.is_set():
+            return False, "Aborted by user."
         q = title_query.strip().lower()
         for win in self.list_windows():
+            if self.abort_event.is_set():
+                return False, "Aborted by user."
             if q in win["title"].lower():
                 hwnd = win["hwnd"]
                 ctypes.windll.user32.ShowWindow(hwnd, 9)
@@ -810,6 +822,8 @@ class SkydiveInputController:
         return False, f"No visible window matching {title_query!r}"
 
     def open_app(self, app_name: str) -> Tuple[bool, str]:
+        if self.abort_event.is_set():
+            return False, "Aborted by user."
         key = app_name.strip().lower()
         # Try focusing an already-open window first
         ok, msg = self.focus_window(key)
@@ -853,6 +867,7 @@ class HumanOverrideMonitor:
         self.on_toggle_pill = on_toggle_pill
 
         self.autonomous_acting = False
+        self._override_lock = threading.Lock()
         self._last_esc_ts = 0.0
         self._ctrl_down = False
         self._kb_listener: Optional[keyboard.Listener] = None
@@ -882,6 +897,14 @@ class HumanOverrideMonitor:
     def _is_recent_synthetic(self, grace_sec: float = 0.22) -> bool:
         return self.controller.synthetic_active or ((time.monotonic() - self.controller.last_synthetic_ts) < grace_sec)
 
+    def _trigger_override_once(self, reason: str) -> None:
+        with self._override_lock:
+            if not self.autonomous_acting:
+                return
+            self.autonomous_acting = False
+        self.controller.request_abort()
+        self.on_user_override(reason)
+
     def _on_key_press(self, key) -> None:
         now = time.monotonic()
         if key in (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
@@ -893,6 +916,7 @@ class HumanOverrideMonitor:
         if key == keyboard.Key.esc and not self._is_recent_synthetic(0.15):
             if (now - self._last_esc_ts) <= 0.85:
                 self._last_esc_ts = 0.0
+                self.autonomous_acting = False
                 self.controller.request_abort()
                 self.on_emergency_stop()
                 return
@@ -901,8 +925,7 @@ class HumanOverrideMonitor:
         if self.autonomous_acting and not self._is_recent_synthetic(0.25):
             # Ignore standalone modifier keys or Esc (handled above)
             if key not in (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r, keyboard.Key.esc):
-                self.controller.request_abort()
-                self.on_user_override("Physical keyboard input detected")
+                self._trigger_override_once("Physical keyboard input detected")
 
     def _on_key_release(self, key) -> None:
         if key in (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
@@ -916,13 +939,11 @@ class HumanOverrideMonitor:
         ref = self.controller.last_synthetic_pos
         if ref is not None:
             if math.hypot(x - ref[0], y - ref[1]) > 32.0:
-                self.controller.request_abort()
-                self.on_user_override("Physical mouse movement detected")
+                self._trigger_override_once("Physical mouse movement detected")
 
     def _on_mouse_click(self, x: int, y: int, button, pressed: bool) -> None:
         if not self.autonomous_acting or not pressed:
             return
         if self._is_recent_synthetic(0.25):
             return
-        self.controller.request_abort()
-        self.on_user_override("Physical mouse click detected")
+        self._trigger_override_once("Physical mouse click detected")
